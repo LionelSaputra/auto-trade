@@ -1,0 +1,538 @@
+import fs from "node:fs";
+import path from "node:path";
+import type {
+  AiSettingsPublic,
+  AiSettingsUpdateInput,
+  LlmProvider,
+  MarketDataProvider,
+} from "./types";
+
+export const DEFAULT_AI_PROVIDER: LlmProvider = "anthropic";
+export const DEFAULT_AI_BASE_URL = "https://api.anthropic.com";
+export const DEFAULT_AI_MODEL = "claude-3-5-sonnet-latest";
+export const DEFAULT_AI_TIMEOUT_MS = 45_000;
+export const MIN_AI_TIMEOUT_MS = 3_000;
+export const MAX_AI_TIMEOUT_MS = 120_000;
+export const MAX_AI_MODEL_LENGTH = 120;
+
+export function isReasoningModelName(model: string): boolean {
+  return /(opus|reason|r1|\bo1\b|\bo3\b|\bo4\b|think|qwq)/i.test(model);
+}
+
+export class SettingsValidationError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SettingsValidationError";
+  }
+}
+
+interface StoredAiSettings {
+  enabled?: boolean;
+  provider?: LlmProvider;
+  baseUrl?: string;
+  apiKey?: string;
+  model?: string;
+  timeoutMs?: number;
+  marketDataProvider?: MarketDataProvider;
+  marketDataApiKey?: string;
+  updatedAt?: string;
+}
+
+export interface ResolvedMarketDataSettings {
+  provider: MarketDataProvider;
+  apiKey: string;
+}
+
+export interface ResolvedAiSettings {
+  enabled: boolean;
+  provider: LlmProvider;
+  baseUrl: string;
+  baseUrlHost: string;
+  apiKey: string;
+  model: string;
+  timeoutMs: number;
+  source: "file" | "env" | "none";
+}
+
+export function getSettingsFilePath(filePath?: string): string {
+  return filePath ?? path.join(process.cwd(), ".litrade.settings.json");
+}
+
+export function maskApiKey(key: string): string {
+  const trimmed = key.trim();
+  if (!trimmed) return "";
+  if (trimmed.length < 16) return "••••";
+  return `${trimmed.slice(0, 6)}••••${trimmed.slice(-4)}`;
+}
+
+function isBlockedPrivateOrMetadataHost(hostname: string): boolean {
+  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  if (!h) return true;
+  if (h === "localhost" || h === "127.0.0.1" || h === "::1") return false;
+  if (h === "0.0.0.0" || h === "::" || h === "metadata.google.internal") {
+    return true;
+  }
+  const ipv4 = /^(\d{1,3})\.(\d{1,3})\.(\d{1,3})\.(\d{1,3})$/.exec(h);
+  if (ipv4) {
+    const [a, b] = [Number(ipv4[1]), Number(ipv4[2])];
+    if (a === 0 || a === 10 || a === 127) return true;
+    if (a === 169 && b === 254) return true; // cloud metadata & link-local
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && b === 168) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    return false;
+  }
+  if (h.includes(":")) {
+    // Block IPv6 link-local (fe80::), ULA (fc00::/fd00::), and IPv4-mapped (::ffff:)
+    if (
+      h.startsWith("fe8") ||
+      h.startsWith("fe9") ||
+      h.startsWith("fea") ||
+      h.startsWith("feb") ||
+      h.startsWith("fc") ||
+      h.startsWith("fd") ||
+      h.startsWith("::ffff:")
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+export function validateBaseUrl(raw: string): string {
+  if (typeof raw !== "string") {
+    throw new SettingsValidationError("Base URL AI harus berupa teks.");
+  }
+
+  const cleaned = raw.trim().replace(/\/+$/, "");
+  if (!cleaned) {
+    throw new SettingsValidationError("Base URL AI wajib diisi.");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new SettingsValidationError(
+      "Format Base URL AI tidak valid. Gunakan URL lengkap seperti https://api.anthropic.com atau http://localhost:11434/v1."
+    );
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    throw new SettingsValidationError(
+      "Protokol Base URL AI harus menggunakan http:// atau https://."
+    );
+  }
+
+  if (!parsed.host || isBlockedPrivateOrMetadataHost(parsed.hostname)) {
+    throw new SettingsValidationError(
+      "Base URL AI tidak mengizinkan alamat jaringan privat atau metadata internal (gunakan domain publik atau localhost)."
+    );
+  }
+
+  return cleaned;
+}
+
+export function extractBaseUrlHost(baseUrl: string): string {
+  try {
+    const parsed = new URL(baseUrl);
+    return parsed.host || "invalid-url";
+  } catch {
+    return "invalid-url";
+  }
+}
+
+export function extractBaseUrlOrigin(baseUrl: string): string {
+  try {
+    const parsed = new URL(baseUrl);
+    return parsed.origin.toLowerCase();
+  } catch {
+    return "invalid-url";
+  }
+}
+
+export function isLocalhostBaseUrl(baseUrl: string): boolean {
+  try {
+    const parsed = new URL(baseUrl);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return false;
+    }
+    const hostname = parsed.hostname.toLowerCase();
+    return (
+      hostname === "localhost" ||
+      hostname === "127.0.0.1" ||
+      hostname === "[::1]" ||
+      hostname === "::1"
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isApiKeyOptional(
+  provider: LlmProvider,
+  baseUrl: string
+): boolean {
+  return provider === "openai" && isLocalhostBaseUrl(baseUrl);
+}
+
+export function validateProvider(provider: unknown): LlmProvider {
+  if (provider === "anthropic" || provider === "openai") {
+    return provider;
+  }
+  throw new SettingsValidationError(
+    'Provider AI tidak valid. Pilih "anthropic" atau "openai".'
+  );
+}
+
+export function validateMarketDataProvider(
+  provider: unknown
+): MarketDataProvider {
+  if (provider === "none" || provider === "finnhub" || provider === "fmp") {
+    return provider;
+  }
+  throw new SettingsValidationError(
+    'Provider Data Pasar tidak valid. Pilih "none", "finnhub", atau "fmp".'
+  );
+}
+
+export function validateModel(raw: unknown): string {
+  if (typeof raw !== "string") {
+    throw new SettingsValidationError("Nama model AI harus berupa teks.");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new SettingsValidationError("Nama model AI tidak boleh kosong.");
+  }
+  if (trimmed.length > MAX_AI_MODEL_LENGTH) {
+    throw new SettingsValidationError(
+      `Nama model AI maksimal ${MAX_AI_MODEL_LENGTH} karakter.`
+    );
+  }
+  return trimmed;
+}
+
+export function clampTimeoutMs(raw: unknown): number {
+  if (typeof raw !== "number" || !Number.isFinite(raw)) {
+    throw new SettingsValidationError(
+      `Timeout AI harus berupa angka antara ${MIN_AI_TIMEOUT_MS} hingga ${MAX_AI_TIMEOUT_MS} ms.`
+    );
+  }
+  return Math.round(
+    Math.min(MAX_AI_TIMEOUT_MS, Math.max(MIN_AI_TIMEOUT_MS, raw))
+  );
+}
+
+export function resolveOpenAiChatUrl(baseUrl: string): string {
+  const cleaned = baseUrl.trim().replace(/\/+$/, "");
+  if (/\/chat\/completions$/i.test(cleaned)) {
+    return cleaned;
+  }
+  if (/\/v\d+$/i.test(cleaned)) {
+    return `${cleaned}/chat/completions`;
+  }
+  return `${cleaned}/v1/chat/completions`;
+}
+
+export function resolveAnthropicMessagesUrl(baseUrl: string): string {
+  const cleaned = baseUrl.trim().replace(/\/+$/, "");
+  if (/\/v1\/messages$/i.test(cleaned)) {
+    return cleaned;
+  }
+  if (/\/v1$/i.test(cleaned)) {
+    return `${cleaned}/messages`;
+  }
+  return `${cleaned}/v1/messages`;
+}
+
+function readStoredSettings(filePath?: string): StoredAiSettings | null {
+  const targetPath = getSettingsFilePath(filePath);
+  try {
+    if (!fs.existsSync(targetPath)) {
+      return null;
+    }
+    const raw = fs.readFileSync(targetPath, "utf8");
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return null;
+    }
+    return parsed as StoredAiSettings;
+  } catch {
+    return null;
+  }
+}
+
+function resolveAiSettingsFromStored(
+  stored: StoredAiSettings | null
+): ResolvedAiSettings {
+  const envApiKey = process.env.ANTHROPIC_API_KEY?.trim() || "";
+  const envBaseUrl = process.env.ANTHROPIC_BASE_URL?.trim() || "";
+  const envModel = process.env.ANTHROPIC_MODEL?.trim() || "";
+
+  const enabled =
+    typeof stored?.enabled === "boolean" ? stored.enabled : true;
+
+  const provider: LlmProvider =
+    stored?.provider === "openai" || stored?.provider === "anthropic"
+      ? stored.provider
+      : DEFAULT_AI_PROVIDER;
+
+  const rawBaseUrl = (
+    (typeof stored?.baseUrl === "string" && stored.baseUrl.trim()) ||
+    envBaseUrl ||
+    DEFAULT_AI_BASE_URL
+  ).replace(/\/+$/, "");
+
+  const model =
+    (typeof stored?.model === "string" && stored.model.trim()) ||
+    envModel ||
+    DEFAULT_AI_MODEL;
+
+  const timeoutMs =
+    typeof stored?.timeoutMs === "number" && Number.isFinite(stored.timeoutMs)
+      ? Math.round(
+          Math.min(
+            MAX_AI_TIMEOUT_MS,
+            Math.max(MIN_AI_TIMEOUT_MS, stored.timeoutMs)
+          )
+        )
+      : DEFAULT_AI_TIMEOUT_MS;
+
+  const storedApiKey =
+    typeof stored?.apiKey === "string" ? stored.apiKey.trim() : "";
+
+  const envAllowedOrigin = extractBaseUrlOrigin(
+    envBaseUrl || DEFAULT_AI_BASE_URL
+  );
+  const canUseEnvKey =
+    Boolean(envApiKey) &&
+    provider === "anthropic" &&
+    extractBaseUrlOrigin(rawBaseUrl) === envAllowedOrigin;
+
+  let apiKey = "";
+  let source: "file" | "env" | "none" = "none";
+
+  if (storedApiKey) {
+    apiKey = storedApiKey;
+    source = "file";
+  } else if (stored && stored.apiKey === "") {
+    // Explicitly cleared in saved settings file; do not silently resurrect env key
+    apiKey = "";
+    source = "none";
+  } else if (canUseEnvKey) {
+    apiKey = envApiKey;
+    source = "env";
+  }
+
+  return {
+    enabled,
+    provider,
+    baseUrl: rawBaseUrl,
+    baseUrlHost: extractBaseUrlHost(rawBaseUrl),
+    apiKey,
+    model,
+    timeoutMs,
+    source,
+  };
+}
+
+export function getResolvedAiSettings(filePath?: string): ResolvedAiSettings {
+  return resolveAiSettingsFromStored(readStoredSettings(filePath));
+}
+
+function resolveMarketDataSettingsFromStored(
+  stored: StoredAiSettings | null
+): ResolvedMarketDataSettings {
+  const provider: MarketDataProvider =
+    stored?.marketDataProvider === "finnhub" ||
+    stored?.marketDataProvider === "fmp" ||
+    stored?.marketDataProvider === "none"
+      ? stored.marketDataProvider
+      : "none";
+
+  if (provider === "none") {
+    return { provider: "none", apiKey: "" };
+  }
+
+  const storedKey =
+    typeof stored?.marketDataApiKey === "string"
+      ? stored.marketDataApiKey.trim()
+      : "";
+
+  let apiKey = "";
+  if (storedKey) {
+    apiKey = storedKey;
+  } else if (stored && stored.marketDataApiKey === "") {
+    apiKey = "";
+  } else if (provider === "finnhub") {
+    apiKey = process.env.FINNHUB_API_KEY?.trim() || "";
+  } else if (provider === "fmp") {
+    apiKey = process.env.FMP_API_KEY?.trim() || "";
+  }
+
+  return { provider, apiKey };
+}
+
+export function getResolvedMarketDataSettings(
+  filePath?: string
+): ResolvedMarketDataSettings {
+  return resolveMarketDataSettingsFromStored(readStoredSettings(filePath));
+}
+
+function buildPublicSettings(stored: StoredAiSettings | null): AiSettingsPublic {
+  const resolved = resolveAiSettingsFromStored(stored);
+  const marketData = resolveMarketDataSettingsFromStored(stored);
+  return {
+    enabled: resolved.enabled,
+    provider: resolved.provider,
+    baseUrl: resolved.baseUrl,
+    model: resolved.model,
+    timeoutMs: resolved.timeoutMs,
+    hasApiKey: Boolean(resolved.apiKey),
+    apiKeyMasked: maskApiKey(resolved.apiKey),
+    source: resolved.source,
+    marketDataProvider: marketData.provider,
+    hasMarketDataApiKey: Boolean(marketData.apiKey),
+    marketDataApiKeyMasked: maskApiKey(marketData.apiKey),
+  };
+}
+
+export function getPublicAiSettings(filePath?: string): AiSettingsPublic {
+  return buildPublicSettings(readStoredSettings(filePath));
+}
+
+export function saveAiSettings(
+  input: AiSettingsUpdateInput,
+  filePath?: string
+): AiSettingsPublic {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new SettingsValidationError("Payload pengaturan AI tidak valid.");
+  }
+
+  const stored = readStoredSettings(filePath);
+  const current = resolveAiSettingsFromStored(stored);
+
+  const enabled =
+    input.enabled !== undefined
+      ? typeof input.enabled === "boolean"
+        ? input.enabled
+        : (() => {
+            throw new SettingsValidationError(
+              "Status aktif AI (enabled) harus berupa boolean."
+            );
+          })()
+      : current.enabled;
+
+  const provider =
+    input.provider !== undefined
+      ? validateProvider(input.provider)
+      : current.provider;
+
+  const baseUrl =
+    input.baseUrl !== undefined
+      ? validateBaseUrl(input.baseUrl)
+      : validateBaseUrl(current.baseUrl);
+
+  const model =
+    input.model !== undefined ? validateModel(input.model) : current.model;
+
+  const timeoutMs =
+    input.timeoutMs !== undefined
+      ? clampTimeoutMs(input.timeoutMs)
+      : current.timeoutMs;
+
+  const originChanged =
+    extractBaseUrlOrigin(baseUrl) !== extractBaseUrlOrigin(current.baseUrl);
+  const hasSuppliedApiKey =
+    typeof input.apiKey === "string" && input.apiKey.trim().length > 0;
+
+  let nextApiKey: string | undefined;
+  if (input.clearApiKey === true) {
+    nextApiKey = "";
+  } else if (hasSuppliedApiKey) {
+    nextApiKey = input.apiKey!.trim();
+  } else if (originChanged && Boolean(current.apiKey)) {
+    if (isApiKeyOptional(provider, baseUrl)) {
+      nextApiKey = "";
+    } else {
+      throw new SettingsValidationError(
+        "Demi keamanan, masukkan ulang API key (atau pilih Hapus Key) saat mengganti origin Endpoint Base URL."
+      );
+    }
+  } else if (typeof stored?.apiKey === "string") {
+    nextApiKey = stored.apiKey.trim();
+  }
+
+  const currentMarket = resolveMarketDataSettingsFromStored(stored);
+  const marketDataProvider =
+    input.marketDataProvider !== undefined
+      ? validateMarketDataProvider(input.marketDataProvider)
+      : currentMarket.provider;
+
+  const marketProviderChanged =
+    marketDataProvider !== "none" &&
+    currentMarket.provider !== "none" &&
+    marketDataProvider !== currentMarket.provider;
+  const hasSuppliedMarketKey =
+    typeof input.marketDataApiKey === "string" &&
+    input.marketDataApiKey.trim().length > 0;
+
+  let nextMarketDataApiKey: string | undefined;
+  if (input.clearMarketDataApiKey === true) {
+    nextMarketDataApiKey = "";
+  } else if (marketDataProvider === "none") {
+    nextMarketDataApiKey = "";
+  } else if (hasSuppliedMarketKey) {
+    nextMarketDataApiKey = input.marketDataApiKey!.trim();
+  } else if (marketProviderChanged && Boolean(currentMarket.apiKey)) {
+    throw new SettingsValidationError(
+      "Demi keamanan, masukkan ulang API key Data Pasar (atau pilih Hapus Key) saat mengganti provider Data Pasar."
+    );
+  } else if (
+    marketDataProvider === currentMarket.provider &&
+    typeof stored?.marketDataApiKey === "string"
+  ) {
+    nextMarketDataApiKey = stored.marketDataApiKey.trim();
+  }
+
+  const toSave: StoredAiSettings = {
+    enabled,
+    provider,
+    baseUrl,
+    model,
+    timeoutMs,
+    ...(nextApiKey !== undefined ? { apiKey: nextApiKey } : {}),
+    marketDataProvider,
+    ...(nextMarketDataApiKey !== undefined
+      ? { marketDataApiKey: nextMarketDataApiKey }
+      : {}),
+    updatedAt: new Date().toISOString(),
+  };
+
+  // Atomic temp-file write + rename prevents partial/corrupt JSON reads under concurrent saves
+  const targetPath = getSettingsFilePath(filePath);
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random()
+    .toString(36)
+    .slice(2, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(toSave, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    fs.renameSync(tmpPath, targetPath);
+    try {
+      fs.chmodSync(targetPath, 0o600);
+    } catch {
+      // chmod may be a no-op on Windows
+    }
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+
+  return buildPublicSettings(toSave);
+}
