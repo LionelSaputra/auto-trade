@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import {
   getResolvedAiSettings,
   isApiKeyOptional,
+  isReasoningModelName,
   resolveAnthropicMessagesUrl,
   resolveOpenAiChatUrl,
   type ResolvedAiSettings,
@@ -246,14 +247,18 @@ function getEntryLiquidityUsd(trade: LogicalTrade): number | null {
 
 function getEntryTokenAgeMinutes(trade: LogicalTrade): number | null {
   const createdMs = trade.entrySnapshot?.metrics?.pairCreatedAtMs;
-  if (typeof createdMs !== "number" || !Number.isFinite(createdMs)) {
+  if (
+    typeof createdMs !== "number" ||
+    !Number.isFinite(createdMs) ||
+    createdMs <= 0
+  ) {
     return null;
   }
   const openedMs = Date.parse(trade.openedAt);
   const refMs = Number.isFinite(openedMs)
     ? openedMs
     : Date.parse(trade.entrySnapshot?.metrics?.fetchedAt ?? "");
-  if (!Number.isFinite(refMs)) {
+  if (!Number.isFinite(refMs) || refMs <= 0) {
     return null;
   }
   return Math.max(0, (refMs - createdMs) / 60_000);
@@ -584,6 +589,7 @@ async function callSelfLearningLlm(params: {
   fetchImpl: typeof fetch;
 }): Promise<LlmCallResult> {
   const { settings, systemPrompt, userPrompt, fetchImpl } = params;
+  const maxTokens = isReasoningModelName(settings.model) ? 4096 : 1800;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), settings.timeoutMs);
 
@@ -602,7 +608,7 @@ async function callSelfLearningLlm(params: {
         headers,
         body: JSON.stringify({
           model: settings.model,
-          max_tokens: 1800,
+          max_tokens: maxTokens,
           temperature: 0.2,
           messages: [
             { role: "system", content: systemPrompt },
@@ -624,7 +630,7 @@ async function callSelfLearningLlm(params: {
         },
         body: JSON.stringify({
           model: settings.model,
-          max_tokens: 1800,
+          max_tokens: maxTokens,
           temperature: 0.2,
           system: systemPrompt,
           messages: [{ role: "user", content: userPrompt }],
@@ -646,7 +652,16 @@ async function callSelfLearningLlm(params: {
     let rawData: unknown;
     try {
       rawData = await res.json();
-    } catch {
+    } catch (jsonErr) {
+      if (
+        controller.signal.aborted ||
+        (jsonErr instanceof Error && jsonErr.name === "AbortError")
+      ) {
+        return {
+          ok: false,
+          error: formatSafeLlmError(jsonErr, settings, undefined, true),
+        };
+      }
       return {
         ok: false,
         error: "Respons server AI tidak dapat diurai sebagai JSON valid.",

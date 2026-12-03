@@ -80,6 +80,32 @@ function resolveTimeoutMs(options?: DexNotificationOptions): number {
   return DEX_NOTIFICATION_TIMEOUT_MS;
 }
 
+const TELEGRAM_FORBIDDEN_TOKEN_CHARS_RE = /[\s/?#\\@\x00-\x1f\x7f]/;
+
+function formatValidatedTelegramTokenPath(rawToken: string): string | null {
+  const trimmed = rawToken.trim();
+  if (!trimmed || TELEGRAM_FORBIDDEN_TOKEN_CHARS_RE.test(trimmed)) {
+    return null;
+  }
+  const colonIdx = trimmed.indexOf(":");
+  if (colonIdx <= 0 || colonIdx !== trimmed.lastIndexOf(":")) {
+    return null;
+  }
+  const botId = trimmed.slice(0, colonIdx);
+  const botSecret = trimmed.slice(colonIdx + 1);
+  if (
+    !botId ||
+    !botSecret ||
+    botId === "." ||
+    botId === ".." ||
+    botSecret === "." ||
+    botSecret === ".."
+  ) {
+    return null;
+  }
+  return `${encodeURIComponent(botId)}:${encodeURIComponent(botSecret)}`;
+}
+
 async function sendTelegram(
   token: string,
   chatId: string,
@@ -87,7 +113,15 @@ async function sendTelegram(
   fetchImpl: typeof fetch,
   timeoutMs: number
 ): Promise<{ ok: boolean; error?: string }> {
-  const url = `https://api.telegram.org/bot${encodeURIComponent(token)}/sendMessage`;
+  const safeTokenPath = formatValidatedTelegramTokenPath(token);
+  if (!safeTokenPath) {
+    return {
+      ok: false,
+      error: "Format Telegram Bot Token tidak valid.",
+    };
+  }
+
+  const url = `https://api.telegram.org/bot${safeTokenPath}/sendMessage`;
   const text = formatNotificationText(event, TELEGRAM_MAX_TEXT_LEN);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -128,7 +162,13 @@ async function sendTelegram(
           };
         }
       }
-    } catch {
+    } catch (bodyErr) {
+      if (
+        controller.signal.aborted ||
+        (bodyErr instanceof Error && bodyErr.name === "AbortError")
+      ) {
+        throw bodyErr;
+      }
       // Ignore non-JSON body on 2xx response
     }
 

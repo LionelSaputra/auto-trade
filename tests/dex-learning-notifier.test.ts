@@ -940,6 +940,136 @@ describe("DEX Guided Self-Learning Engine", () => {
       cleanupFile(settingsPath);
     }
   });
+
+  it("classifies corrupt pairCreatedAtMs<=0 as UNKNOWN, scales max_tokens for reasoning models, and reports timeout during res.json()", async () => {
+    // 1. Corrupt pairCreatedAtMs <= 0 => UNKNOWN (not >=180m)
+    const zeroCreatedTrade = makeClosedTrade({
+      id: "t_zero_ts",
+      positionId: "pos_zero_ts",
+      entrySol: 0.5,
+      realizedPnlSol: 0.05,
+      realizedPnlPct: 10,
+      maePct: -2,
+      mfePct: 12,
+      holdMinutes: 20,
+      exitReason: "TAKE_PROFIT",
+      openedAt: "2026-12-02T00:00:00.000Z",
+      closedAt: "2026-12-02T00:20:00.000Z",
+    });
+    if (zeroCreatedTrade.entrySnapshot) {
+      zeroCreatedTrade.entrySnapshot.metrics.pairCreatedAtMs = 0;
+    }
+    const zeroAgeStats = computeDeterministicLearningStats([zeroCreatedTrade]);
+    assert.equal(
+      zeroAgeStats.byTokenAgeMinutes.find((b) => b.bucket === "UNKNOWN")?.trades,
+      1
+    );
+    assert.equal(
+      zeroAgeStats.byTokenAgeMinutes.find((b) => b.bucket === ">=180m")?.trades,
+      0
+    );
+
+    const dbPath = makeTempPath("litrade-sl-reasoning", ".db");
+    const settingsPath = makeTempPath("litrade-sl-reasoning-settings", ".json");
+    const db = new DexDatabase(dbPath);
+    try {
+      for (const trade of makeTwelveLogicalTradesWithPartialSlices()) {
+        db.insertClosedTrade(trade);
+      }
+
+      // 2. Reasoning model scales max_tokens to 4096
+      saveAiSettings(
+        {
+          enabled: true,
+          provider: "anthropic",
+          baseUrl: "https://api.anthropic.com",
+          apiKey: "sk-ant-reasoning-test-key",
+          model: "claude-opus-4-1",
+          timeoutMs: 5_000,
+        },
+        settingsPath
+      );
+
+      let capturedMaxTokens = 0;
+      const reasoningRes = await generateLearningProposal({
+        db,
+        modeFilter: "paper",
+        settingsFilePath: settingsPath,
+        fetchImpl: async (_input, init) => {
+          const parsedBody = JSON.parse(String(init?.body ?? "{}")) as {
+            max_tokens?: number;
+          };
+          capturedMaxTokens = parsedBody.max_tokens ?? 0;
+          return new Response(
+            JSON.stringify({
+              content: [
+                {
+                  type: "text",
+                  text: JSON.stringify({
+                    diagnosisId: "Analisis model reasoning selesai.",
+                    proposedFilterChanges: {},
+                    proposedLessons: [],
+                  }),
+                },
+              ],
+            }),
+            { status: 200, headers: { "content-type": "application/json" } }
+          );
+        },
+      });
+      assert.equal(reasoningRes.ok, true);
+      assert.equal(capturedMaxTokens, 4096);
+
+      // 3. Timeout firing during res.json() reports timeout error (not JSON parse error)
+      saveAiSettings(
+        {
+          enabled: true,
+          provider: "anthropic",
+          baseUrl: "https://api.anthropic.com",
+          apiKey: "sk-ant-timeout-json-key",
+          model: "claude-3-5-sonnet-latest",
+          timeoutMs: 3_000,
+        },
+        settingsPath
+      );
+
+      const jsonAbortRes = await generateLearningProposal({
+        db,
+        modeFilter: "paper",
+        settingsFilePath: settingsPath,
+        fetchImpl: async (_input, init) => {
+          const signal = init?.signal;
+          const fakeRes = {
+            ok: true,
+            status: 200,
+            headers: new Headers({ "content-type": "application/json" }),
+            json: () =>
+              new Promise((_resolve, reject) => {
+                if (signal?.aborted) {
+                  const err = new Error("Aborted");
+                  err.name = "AbortError";
+                  reject(err);
+                  return;
+                }
+                const err = new Error("Aborted during json read");
+                err.name = "AbortError";
+                reject(err);
+              }),
+          } as unknown as Response;
+          return fakeRes;
+        },
+      });
+      assert.equal(jsonAbortRes.ok, false);
+      if (!jsonAbortRes.ok) {
+        assert.match(jsonAbortRes.error, /timeout/i);
+        assert.doesNotMatch(jsonAbortRes.error, /JSON valid/i);
+      }
+    } finally {
+      db.close();
+      cleanupDbFiles(dbPath);
+      cleanupFile(settingsPath);
+    }
+  });
 });
 
 describe("DEX Telegram & Discord Notifier", () => {
@@ -992,8 +1122,9 @@ describe("DEX Telegram & Discord Notifier", () => {
     assert.ok(dcCall);
     assert.equal(
       tgCall.url,
-      `https://api.telegram.org/bot${encodeURIComponent("123456:ABCDEF_secret_token")}/sendMessage`
+      "https://api.telegram.org/bot123456:ABCDEF_secret_token/sendMessage"
     );
+    assert.equal(tgCall.url.includes("%3A"), false);
     assert.equal(tgCall.body.chat_id, "-100987654321");
     assert.ok(String(tgCall.body.text).includes("Kandidat Live Baru: BONK"));
     assert.equal(tgCall.hasSignal, true);
@@ -1183,5 +1314,73 @@ describe("DEX Telegram & Discord Notifier", () => {
     assert.equal(abortedAt5s, true);
     assert.equal(defaultTimeoutRes.discordOk, false);
     assert.match(defaultTimeoutRes.error ?? "", /5 detik/);
+  });
+
+  it("rejects malformed/injection Telegram tokens without fetch and reports timeout if Telegram res.text() aborts", async () => {
+    const badTokens = [
+      "no_colon_token_SECRET",
+      "123456:abc/../../sendEvil",
+      "123456:abc?chat_id=evil",
+      "123456:abc#frag",
+      "123456:abc def",
+      "123456:..",
+      ":onlysecret",
+    ];
+
+    for (const badToken of badTokens) {
+      let called = false;
+      const res = await sendDexNotification(
+        {
+          ...baseSettings,
+          telegramBotToken: badToken,
+          telegramChatId: "12345",
+        },
+        { kind: "TEST", title: "Bad Token", lines: ["Should not send"] },
+        async () => {
+          called = true;
+          return new Response(JSON.stringify({ ok: true }), { status: 200 });
+        }
+      );
+
+      assert.equal(called, false, `Should not fetch for malformed token: ${badToken}`);
+      assert.equal(res.telegramOk, false);
+      assert.ok(res.error && res.error.length > 0);
+      assert.equal(res.error.includes(badToken), false);
+    }
+
+    // Timeout during Telegram res.text() body read must return telegramOk=false + timeout error
+    const bodyAbortRes = await sendDexNotification(
+      {
+        ...baseSettings,
+        telegramBotToken: "123456:VALID_SECRET_TOKEN",
+        telegramChatId: "12345",
+      },
+      { kind: "TEST", title: "Slow Body", lines: ["Stalled body read"] },
+      async (_input, init) => {
+        const signal = init?.signal;
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ "content-type": "application/json" }),
+          text: () =>
+            new Promise<string>((_resolve, reject) => {
+              signal?.addEventListener(
+                "abort",
+                () => {
+                  const err = new Error("Body read aborted");
+                  err.name = "AbortError";
+                  reject(err);
+                },
+                { once: true }
+              );
+            }),
+        } as unknown as Response;
+      },
+      { timeoutMs: 30 }
+    );
+
+    assert.equal(bodyAbortRes.telegramOk, false);
+    assert.match(bodyAbortRes.error ?? "", /timeout/i);
+    assert.equal((bodyAbortRes.error ?? "").includes("VALID_SECRET_TOKEN"), false);
   });
 });
