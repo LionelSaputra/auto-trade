@@ -463,6 +463,81 @@ describe("parseConfirmedSwapBalances", () => {
     assert.equal(parsed.postTokenAmountRaw, "650");
   });
 
+  it("rejects confirmed-but-reverted transactions when meta.err is non-null", () => {
+    const wallet = Keypair.generate().publicKey.toBase58();
+    const mint = Keypair.generate().publicKey.toBase58();
+
+    const revertedTx = {
+      transaction: {
+        message: {
+          accountKeys: [wallet],
+        },
+      },
+      meta: {
+        err: { InstructionError: [2, { Custom: 6001 }] },
+        fee: 500_000,
+        preBalances: [1_000_000_000],
+        postBalances: [999_500_000],
+        preTokenBalances: [],
+        postTokenBalances: [],
+      },
+    };
+
+    assert.throws(
+      () => parseConfirmedSwapBalances(revertedTx, wallet, mint),
+      /meta\.err/i
+    );
+
+    // Explicit meta.err: null must still succeed
+    const okNullErr = parseConfirmedSwapBalances(
+      {
+        ...revertedTx,
+        meta: { ...revertedTx.meta, err: null },
+      },
+      wallet,
+      mint
+    );
+    assert.equal(okNullErr.netSolDeltaSol, -0.0005);
+  });
+
+  it("preserves accountKeys positional alignment when an earlier entry is malformed and rejects empty walletPubkey", () => {
+    const wallet = Keypair.generate().publicKey.toBase58();
+    const mint = Keypair.generate().publicKey.toBase58();
+
+    const txWithMalformedEntry = {
+      transaction: {
+        message: {
+          accountKeys: [
+            {} as unknown as string, // malformed entry at index 0 must NOT shift wallet from index 1 -> 0
+            wallet,
+          ],
+        },
+      },
+      meta: {
+        err: null,
+        fee: 50_000,
+        preBalances: [9_000_000_000, 1_000_000_000],
+        postBalances: [9_000_000_000, 949_950_000],
+        preTokenBalances: [],
+        postTokenBalances: [
+          { owner: wallet, mint, uiTokenAmount: { amount: "12345" } },
+        ],
+      },
+    };
+
+    const parsed = parseConfirmedSwapBalances(
+      txWithMalformedEntry,
+      wallet,
+      mint
+    );
+    assert.equal(parsed.netSolDeltaSol, -0.05005);
+    assert.equal(parsed.tokenDeltaRaw, "12345");
+
+    assert.throws(() =>
+      parseConfirmedSwapBalances(txWithMalformedEntry, "", mint)
+    );
+  });
+
   it("throws when walletPubkey is missing from transaction accountKeys", () => {
     const wallet = Keypair.generate().publicKey.toBase58();
     const mint = Keypair.generate().publicKey.toBase58();
@@ -527,10 +602,18 @@ describe("canSafelyCloseAta & CloseAccount instruction/transaction builders", ()
       true
     );
 
-    // WSOL (SOL_MINT) -> false even when zero balance
+    // WSOL (SOL_MINT) -> false even when zero balance or whitespace-padded
     assert.equal(
       canSafelyCloseAta({
         mint: SOL_MINT,
+        amountRaw: "0",
+        tokenProgramId: SPL_TOKEN_PROGRAM_ID,
+      }),
+      false
+    );
+    assert.equal(
+      canSafelyCloseAta({
+        mint: `  ${SOL_MINT}  `,
         amountRaw: "0",
         tokenProgramId: SPL_TOKEN_PROGRAM_ID,
       }),
@@ -802,10 +885,12 @@ describe("fetchWalletEmptyClosableAtas", () => {
     ]);
   });
 
-  it("never leaks RPC API key query params in thrown errors", async () => {
+  it("never leaks RPC API key query params or path tokens in thrown errors and classifies AbortError timeouts", async () => {
     const wallet = Keypair.generate().publicKey.toBase58();
     const secretApiKey = "HELIUS_SECRET_KEY_SHOULD_NOT_LEAK";
-    const mockFetch: typeof fetch = async () =>
+    const secretPathToken = "ALCHEMY_SECRET_PATH_999";
+
+    const mockFetch401: typeof fetch = async () =>
       new Response("Unauthorized", { status: 401 });
 
     await assert.rejects(
@@ -813,11 +898,36 @@ describe("fetchWalletEmptyClosableAtas", () => {
         fetchWalletEmptyClosableAtas({
           rpcUrl: `https://mainnet.helius-rpc.com/?api-key=${secretApiKey}`,
           walletPubkey: wallet,
-          fetchImpl: mockFetch,
+          fetchImpl: mockFetch401,
         }),
       (err: unknown) => {
         assert.ok(err instanceof Error);
         assert.equal(err.message.includes(secretApiKey), false);
+        assert.ok(err.message.includes("https://mainnet.helius-rpc.com"));
+        return true;
+      }
+    );
+
+    const mockFetchAbort: typeof fetch = async () => {
+      const abortErr = new Error("Request aborted");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    };
+
+    await assert.rejects(
+      () =>
+        fetchWalletEmptyClosableAtas({
+          rpcUrl: `https://solana-mainnet.g.alchemy.com/v2/${secretPathToken}`,
+          walletPubkey: wallet,
+          fetchImpl: mockFetchAbort,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /timeout/i);
+        assert.equal(err.message.includes(secretPathToken), false);
+        assert.ok(
+          err.message.includes("https://solana-mainnet.g.alchemy.com")
+        );
         return true;
       }
     );
@@ -1044,5 +1154,78 @@ describe("reconcileLivePositionsOnChain", () => {
     assert.equal(results[1].positionId, "pos-huge-reduced");
     assert.equal(results[1].action, "UPDATE_BALANCE");
     assert.equal(results[1].onChainAmountRaw, "9007199254740993004");
+  });
+
+  it("fails closed (throws instead of emitting MARK_EXTERNALLY_CLOSED) on malformed result.value or unparsed token account entries", async () => {
+    const wallet = Keypair.generate().publicKey.toBase58();
+    const secretKey = "SUPER_SECRET_RPC_KEY_123";
+    const openPos = makeLivePosition({
+      id: "pos-open-live",
+      symbol: "LIVE",
+      remainingTokenAmount: "1000000",
+    });
+
+    // Case 1: HTTP 200 with { result: null } (missing result.value array)
+    const mockNullResultFetch: typeof fetch = async () =>
+      new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: null }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+
+    await assert.rejects(
+      () =>
+        reconcileLivePositionsOnChain({
+          positions: [openPos],
+          rpcUrl: `https://mainnet.helius-rpc.com/?api-key=${secretKey}`,
+          walletPubkey: wallet,
+          fetchImpl: mockNullResultFetch,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /result\.value bukan array/i);
+        assert.equal(err.message.includes(secretKey), false);
+        return true;
+      }
+    );
+
+    // Case 2: HTTP 200 with non-empty value lacking parsed.info (e.g., raw base64 data)
+    const mockUnparsedItemsFetch: typeof fetch = async (_input, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        params: [string, { programId: string }, { encoding: string }];
+      };
+      const progId = body.params[1].programId;
+      const value =
+        progId === SPL_TOKEN_PROGRAM_ID
+          ? [
+              {
+                pubkey: Keypair.generate().publicKey.toBase58(),
+                account: {
+                  owner: SPL_TOKEN_PROGRAM_ID,
+                  data: ["AAAA", "base64"],
+                },
+              },
+            ]
+          : [];
+      return new Response(
+        JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value } }),
+        { status: 200, headers: { "content-type": "application/json" } }
+      );
+    };
+
+    await assert.rejects(
+      () =>
+        reconcileLivePositionsOnChain({
+          positions: [openPos],
+          rpcUrl: `https://mainnet.helius-rpc.com/?api-key=${secretKey}`,
+          walletPubkey: wallet,
+          fetchImpl: mockUnparsedItemsFetch,
+        }),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /parsed\.info/i);
+        assert.equal(err.message.includes(secretKey), false);
+        return true;
+      }
+    );
   });
 });

@@ -183,6 +183,14 @@ function extractAccountKeyString(
   return null;
 }
 
+function redactRpcUrl(rawUrl: string): string {
+  try {
+    return new URL(rawUrl).origin;
+  } catch {
+    return "[invalid-rpc-url]";
+  }
+}
+
 function parsePublicKeyStrict(value: string, label: string): PublicKey {
   if (typeof value !== "string" || value.trim().length === 0) {
     throw new Error(`${label} tidak boleh kosong.`);
@@ -356,6 +364,21 @@ export function parseConfirmedSwapBalances(
   }
 
   const { meta, transaction } = txResult;
+  if (meta.err != null) {
+    let errDetail = "transaksi gagal dieksekusi on-chain";
+    try {
+      errDetail = JSON.stringify(meta.err);
+    } catch {
+      // keep fallback detail
+    }
+    throw new Error(`Transaksi swap gagal on-chain (meta.err: ${errDetail}).`);
+  }
+
+  if (typeof walletPubkey !== "string" || walletPubkey.trim().length === 0) {
+    throw new Error("walletPubkey tidak boleh kosong.");
+  }
+  const normalizedWallet = walletPubkey.trim();
+
   const preBalances = meta.preBalances;
   const postBalances = meta.postBalances;
   if (
@@ -375,27 +398,22 @@ export function parseConfirmedSwapBalances(
     transaction?.message?.staticAccountKeys ??
     [];
   for (const entry of rawKeys) {
-    const key = extractAccountKeyString(entry);
-    if (key) {
-      accountKeys.push(key);
-    }
+    accountKeys.push(extractAccountKeyString(entry) ?? "");
   }
 
   if (meta.loadedAddresses && accountKeys.length < preBalances.length) {
     for (const entry of meta.loadedAddresses.writable ?? []) {
-      const key = extractAccountKeyString(entry);
-      if (key) accountKeys.push(key);
+      accountKeys.push(extractAccountKeyString(entry) ?? "");
     }
     for (const entry of meta.loadedAddresses.readonly ?? []) {
-      const key = extractAccountKeyString(entry);
-      if (key) accountKeys.push(key);
+      accountKeys.push(extractAccountKeyString(entry) ?? "");
     }
   }
 
-  const walletIndex = accountKeys.indexOf(walletPubkey);
+  const walletIndex = accountKeys.indexOf(normalizedWallet);
   if (walletIndex < 0 || walletIndex >= preBalances.length) {
     throw new Error(
-      `Wallet ${walletPubkey} tidak ditemukan pada accountKeys transaksi.`
+      `Wallet ${normalizedWallet} tidak ditemukan pada accountKeys transaksi.`
     );
   }
 
@@ -423,7 +441,7 @@ export function parseConfirmedSwapBalances(
 
   let preTokenTotal = 0n;
   for (const entry of meta.preTokenBalances ?? []) {
-    if (entry.owner === walletPubkey && entry.mint === mint) {
+    if (entry.owner === normalizedWallet && entry.mint === mint) {
       const amount = parseNonNegativeBigInt(entry.uiTokenAmount?.amount ?? "0");
       if (amount === null) {
         throw new Error(
@@ -436,7 +454,7 @@ export function parseConfirmedSwapBalances(
 
   let postTokenTotal = 0n;
   for (const entry of meta.postTokenBalances ?? []) {
-    if (entry.owner === walletPubkey && entry.mint === mint) {
+    if (entry.owner === normalizedWallet && entry.mint === mint) {
       const amount = parseNonNegativeBigInt(entry.uiTokenAmount?.amount ?? "0");
       if (amount === null) {
         throw new Error(
@@ -465,13 +483,17 @@ export function parseConfirmedSwapBalances(
  * withheld transfer fees.
  */
 export function canSafelyCloseAta(account: AtaSafetyCheckInput): boolean {
-  if (!account || typeof account.mint !== "string" || !account.mint.trim()) {
+  if (!account || typeof account.mint !== "string") {
+    return false;
+  }
+  const trimmedMint = account.mint.trim();
+  if (!trimmedMint) {
     return false;
   }
   if (!SUPPORTED_TOKEN_PROGRAMS.has(account.tokenProgramId)) {
     return false;
   }
-  if (account.mint === SOL_MINT) {
+  if (trimmedMint === SOL_MINT) {
     return false;
   }
 
@@ -611,6 +633,7 @@ async function fetchOwnerTokenAccountsForProgram(params: {
 }): Promise<ParsedRpcTokenAccount[]> {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), DEFAULT_RPC_TIMEOUT_MS);
+  const safeRpcLabel = redactRpcUrl(params.rpcUrl);
 
   try {
     const res = await params.fetchImpl(params.rpcUrl, {
@@ -630,8 +653,9 @@ async function fetchOwnerTokenAccountsForProgram(params: {
     });
 
     if (!res.ok) {
+      await res.body?.cancel().catch(() => undefined);
       throw new Error(
-        `RPC getTokenAccountsByOwner gagal dengan HTTP ${res.status}.`
+        `RPC getTokenAccountsByOwner (${safeRpcLabel}) gagal dengan HTTP ${res.status}.`
       );
     }
 
@@ -654,20 +678,28 @@ async function fetchOwnerTokenAccountsForProgram(params: {
             };
           };
         }>;
-      };
-    };
+      } | null;
+    } | null;
+
+    if (!payload || typeof payload !== "object") {
+      throw new Error(
+        `RPC getTokenAccountsByOwner (${safeRpcLabel}) mengembalikan payload tidak valid.`
+      );
+    }
 
     if (payload.error) {
       const codePart =
         payload.error.code !== undefined ? ` (${payload.error.code})` : "";
       throw new Error(
-        `RPC getTokenAccountsByOwner mengembalikan error${codePart}.`
+        `RPC getTokenAccountsByOwner (${safeRpcLabel}) mengembalikan error${codePart}.`
       );
     }
 
     const items = payload.result?.value;
     if (!Array.isArray(items)) {
-      return [];
+      throw new Error(
+        `RPC getTokenAccountsByOwner (${safeRpcLabel}) mengembalikan format tidak valid (result.value bukan array).`
+      );
     }
 
     const parsedAccounts: ParsedRpcTokenAccount[] = [];
@@ -681,11 +713,15 @@ async function fetchOwnerTokenAccountsForProgram(params: {
 
       if (
         typeof ataAddress !== "string" ||
+        ataAddress.trim().length === 0 ||
         typeof mint !== "string" ||
+        mint.trim().length === 0 ||
         typeof amountRaw !== "string" ||
         !UNSIGNED_INTEGER_RE.test(amountRaw.trim())
       ) {
-        continue;
+        throw new Error(
+          `RPC getTokenAccountsByOwner (${safeRpcLabel}) mengembalikan entri token account tidak valid tanpa parsed.info yang lengkap.`
+        );
       }
 
       if (owner !== params.walletPubkey) {
@@ -693,8 +729,8 @@ async function fetchOwnerTokenAccountsForProgram(params: {
       }
 
       parsedAccounts.push({
-        ataAddress,
-        mint,
+        ataAddress: ataAddress.trim(),
+        mint: mint.trim(),
         owner,
         amountRaw: amountRaw.trim(),
         tokenProgramId: programId,
@@ -704,8 +740,13 @@ async function fetchOwnerTokenAccountsForProgram(params: {
 
     return parsedAccounts;
   } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") {
-      throw new Error("RPC getTokenAccountsByOwner timeout.");
+    if (
+      controller.signal.aborted ||
+      (err instanceof Error && err.name === "AbortError")
+    ) {
+      throw new Error(
+        `RPC getTokenAccountsByOwner (${safeRpcLabel}) timeout.`
+      );
     }
     if (
       err instanceof Error &&
@@ -713,7 +754,9 @@ async function fetchOwnerTokenAccountsForProgram(params: {
     ) {
       throw err;
     }
-    throw new Error("Gagal mengambil daftar token account wallet dari RPC.");
+    throw new Error(
+      `Gagal mengambil daftar token account wallet dari RPC (${safeRpcLabel}).`
+    );
   } finally {
     clearTimeout(timer);
   }
