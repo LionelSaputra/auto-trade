@@ -6,9 +6,15 @@
     "dev": "node --use-system-ca ./node_modules/next/dist/bin/next dev",
     "build": "next build",
     "start": "node --use-system-ca ./node_modules/next/dist/bin/next start -H 127.0.0.1",
-    "test": "tsx --test tests/core.test.ts"
+    "test": "node scripts/run-tests.mjs",
+    "test:dex": "node scripts/run-tests.mjs --dex-only",
+    "dex:worker": "node --use-system-ca --env-file-if-exists=.env.local ./node_modules/tsx/dist/cli.mjs src/dex-worker/index.ts",
+    "dev:dex": "node scripts/run-with-dex.mjs dev",
+    "start:dex": "node scripts/run-with-dex.mjs start"
   },
   "dependencies": {
+    "@solana/web3.js": "^1.99.0",
+    "bs58": "^6.0.0",
     "lightweight-charts": "4.2.3",
     "lucide-react": "^0.511.0",
     "next": "^15.3.0",

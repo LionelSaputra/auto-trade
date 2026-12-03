@@ -35,6 +35,12 @@ yarn-error.log*
 # local user settings (may contain API keys)
 .litrade.settings.json
 
+# Solana DEX bot local runtime files
+.litrade.dex.db
+.litrade.dex.db-wal
+.litrade.dex.db-shm
+.litrade.dex-worker.lock
+
 # internal design/planning artifacts
 .impeccable/
 DESIGN.md

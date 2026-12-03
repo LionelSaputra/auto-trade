@@ -1,6 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
 import type {
+  DexResolvedSettings,
+  DexSettingsPublic,
+  DexSettingsUpdateInput,
+} from "./dex/types";
+import type {
   AiSettingsPublic,
   AiSettingsUpdateInput,
   LlmProvider,
@@ -26,6 +31,16 @@ export class SettingsValidationError extends Error {
   }
 }
 
+interface StoredDexSettings {
+  heliusApiKey?: string;
+  heliusRpcUrl?: string;
+  mobulaApiKey?: string;
+  jupiterApiKey?: string;
+  telegramBotToken?: string;
+  telegramChatId?: string;
+  discordWebhookUrl?: string;
+}
+
 interface StoredAiSettings {
   enabled?: boolean;
   provider?: LlmProvider;
@@ -35,6 +50,7 @@ interface StoredAiSettings {
   timeoutMs?: number;
   marketDataProvider?: MarketDataProvider;
   marketDataApiKey?: string;
+  dex?: StoredDexSettings;
   updatedAt?: string;
 }
 
@@ -379,6 +395,401 @@ export function getResolvedMarketDataSettings(
   return resolveMarketDataSettingsFromStored(readStoredSettings(filePath));
 }
 
+function writeStoredSettingsAtomic(
+  toSave: StoredAiSettings,
+  filePath?: string
+): void {
+  // Atomic temp-file write + rename prevents partial/corrupt JSON reads under concurrent saves
+  const targetPath = getSettingsFilePath(filePath);
+  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random()
+    .toString(36)
+    .slice(2, 8)}.tmp`;
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(toSave, null, 2)}\n`, {
+      encoding: "utf8",
+      mode: 0o600,
+    });
+    fs.renameSync(tmpPath, targetPath);
+    try {
+      fs.chmodSync(targetPath, 0o600);
+    } catch {
+      // chmod may be a no-op on Windows
+    }
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
+const FORBIDDEN_PRIVATE_KEY_FIELD_RE =
+  /private_?key|seed_?phrase|mnemonic|solana_?bot_?private/i;
+
+function assertNoForbiddenDexSecretFields(input: Record<string, unknown>): void {
+  for (const [key, val] of Object.entries(input)) {
+    if (val !== undefined && FORBIDDEN_PRIVATE_KEY_FIELD_RE.test(key)) {
+      throw new SettingsValidationError(
+        "SOLANA_BOT_PRIVATE_KEY tidak boleh dikirim atau disimpan ke .litrade.settings.json. Atur hanya di .env.local."
+      );
+    }
+  }
+}
+
+export function validateWebhookUrl(raw: string): string {
+  if (typeof raw !== "string") {
+    throw new SettingsValidationError("URL webhook harus berupa teks.");
+  }
+
+  const cleaned = raw.trim();
+  if (!cleaned) {
+    throw new SettingsValidationError("URL webhook wajib diisi.");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new SettingsValidationError(
+      "Format URL webhook tidak valid. Gunakan URL HTTPS publik yang lengkap."
+    );
+  }
+
+  if (parsed.protocol !== "https:") {
+    throw new SettingsValidationError(
+      "URL webhook wajib menggunakan protokol https://."
+    );
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new SettingsValidationError(
+      "URL webhook tidak boleh menyertakan kredensial user:password."
+    );
+  }
+
+  const hostLower = parsed.hostname.toLowerCase();
+  if (
+    !parsed.host ||
+    !hostLower.includes(".") ||
+    hostLower.endsWith(".local") ||
+    hostLower.endsWith(".internal") ||
+    isLocalhostBaseUrl(cleaned) ||
+    isBlockedPrivateOrMetadataHost(parsed.hostname)
+  ) {
+    throw new SettingsValidationError(
+      "URL webhook tidak mengizinkan localhost, alamat jaringan privat, atau metadata internal."
+    );
+  }
+
+  return cleaned;
+}
+
+function validateHeliusRpcUrl(raw: string): string {
+  if (typeof raw !== "string") {
+    throw new SettingsValidationError("URL Helius RPC harus berupa teks.");
+  }
+
+  const cleaned = raw.trim();
+  if (!cleaned) {
+    throw new SettingsValidationError("URL Helius RPC tidak boleh kosong.");
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(cleaned);
+  } catch {
+    throw new SettingsValidationError(
+      "Format URL Helius RPC tidak valid. Gunakan URL https:// yang lengkap."
+    );
+  }
+
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new SettingsValidationError(
+      "Protokol URL Helius RPC harus menggunakan https:// atau http://."
+    );
+  }
+
+  if (parsed.protocol === "http:" && !isLocalhostBaseUrl(cleaned)) {
+    throw new SettingsValidationError(
+      "URL Helius RPC publik wajib menggunakan protokol https://."
+    );
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new SettingsValidationError(
+      "URL Helius RPC tidak boleh menyertakan kredensial user:password."
+    );
+  }
+
+  if (!parsed.host || isBlockedPrivateOrMetadataHost(parsed.hostname)) {
+    throw new SettingsValidationError(
+      "URL Helius RPC tidak mengizinkan alamat jaringan privat atau metadata internal."
+    );
+  }
+
+  return cleaned;
+}
+
+function maskSecretUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    const segments = parsed.pathname.split("/").filter(Boolean);
+    const lastSeg = segments[segments.length - 1] ?? "";
+    const suffix = lastSeg.length >= 16 ? lastSeg.slice(-4) : "";
+    return `${parsed.origin}/••••${suffix}`;
+  } catch {
+    return "••••";
+  }
+}
+
+function maskCustomRpcUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    const base = `${parsed.origin}${parsed.pathname === "/" ? "" : parsed.pathname}`;
+    if (!parsed.search) return base;
+    const maskedParams = new URLSearchParams();
+    for (const [k, v] of parsed.searchParams.entries()) {
+      if (/key|token|secret|auth/i.test(k)) {
+        maskedParams.set(k, "••••");
+      } else {
+        maskedParams.set(k, v);
+      }
+    }
+    return `${base}?${maskedParams.toString()}`;
+  } catch {
+    return "••••";
+  }
+}
+
+function deriveWsUrlFromRpcUrl(rpcUrl: string): string {
+  if (rpcUrl.startsWith("https://")) {
+    return `wss://${rpcUrl.slice("https://".length)}`;
+  }
+  if (rpcUrl.startsWith("http://")) {
+    return `ws://${rpcUrl.slice("http://".length)}`;
+  }
+  return "";
+}
+
+function resolveDexSettingsFromStored(
+  stored: StoredAiSettings | null
+): DexResolvedSettings {
+  const dex = stored?.dex;
+  const heliusApiKey =
+    typeof dex?.heliusApiKey === "string" ? dex.heliusApiKey.trim() : "";
+  const customRpcUrl =
+    typeof dex?.heliusRpcUrl === "string" ? dex.heliusRpcUrl.trim() : "";
+  const mobulaApiKey =
+    typeof dex?.mobulaApiKey === "string" ? dex.mobulaApiKey.trim() : "";
+  const jupiterApiKey =
+    typeof dex?.jupiterApiKey === "string" ? dex.jupiterApiKey.trim() : "";
+  const telegramBotToken =
+    typeof dex?.telegramBotToken === "string"
+      ? dex.telegramBotToken.trim()
+      : "";
+  const telegramChatId =
+    typeof dex?.telegramChatId === "string" ? dex.telegramChatId.trim() : "";
+  const discordWebhookUrl =
+    typeof dex?.discordWebhookUrl === "string"
+      ? dex.discordWebhookUrl.trim()
+      : "";
+
+  const heliusRpcUrl = customRpcUrl
+    ? customRpcUrl
+    : heliusApiKey
+      ? `https://mainnet.helius-rpc.com/?api-key=${heliusApiKey}`
+      : "";
+
+  const heliusWsUrl = customRpcUrl
+    ? deriveWsUrlFromRpcUrl(customRpcUrl)
+    : heliusApiKey
+      ? `wss://mainnet.helius-rpc.com/?api-key=${heliusApiKey}`
+      : "";
+
+  return {
+    heliusApiKey,
+    heliusRpcUrl,
+    heliusWsUrl,
+    mobulaApiKey,
+    jupiterApiKey,
+    telegramBotToken,
+    telegramChatId,
+    discordWebhookUrl,
+  };
+}
+
+export function getResolvedDexSettings(filePath?: string): DexResolvedSettings {
+  return resolveDexSettingsFromStored(readStoredSettings(filePath));
+}
+
+function buildPublicDexSettings(
+  stored: StoredAiSettings | null
+): DexSettingsPublic {
+  const resolved = resolveDexSettingsFromStored(stored);
+  const customRpcUrl =
+    typeof stored?.dex?.heliusRpcUrl === "string"
+      ? stored.dex.heliusRpcUrl.trim()
+      : "";
+
+  return {
+    hasHeliusApiKey: Boolean(resolved.heliusApiKey),
+    heliusApiKeyMasked: maskApiKey(resolved.heliusApiKey),
+    heliusRpcUrlCustom: maskCustomRpcUrl(customRpcUrl),
+    hasMobulaApiKey: Boolean(resolved.mobulaApiKey),
+    mobulaApiKeyMasked: maskApiKey(resolved.mobulaApiKey),
+    hasJupiterApiKey: Boolean(resolved.jupiterApiKey),
+    jupiterApiKeyMasked: maskApiKey(resolved.jupiterApiKey),
+    hasTelegramBotToken: Boolean(resolved.telegramBotToken),
+    telegramBotTokenMasked: maskApiKey(resolved.telegramBotToken),
+    telegramChatId: resolved.telegramChatId,
+    hasDiscordWebhook: Boolean(resolved.discordWebhookUrl),
+    discordWebhookUrlMasked: maskSecretUrl(resolved.discordWebhookUrl),
+  };
+}
+
+export function getPublicDexSettings(filePath?: string): DexSettingsPublic {
+  return buildPublicDexSettings(readStoredSettings(filePath));
+}
+
+function resolveSecretFieldUpdate(
+  existing: string | undefined,
+  supplied: unknown,
+  clearFlag: boolean | undefined,
+  label: string
+): string {
+  if (clearFlag === true) {
+    return "";
+  }
+  if (supplied !== undefined) {
+    if (typeof supplied !== "string") {
+      throw new SettingsValidationError(`${label} harus berupa teks.`);
+    }
+    const trimmed = supplied.trim();
+    if (trimmed.length > 0) {
+      return trimmed;
+    }
+  }
+  return typeof existing === "string" ? existing.trim() : "";
+}
+
+function mergeStoredDexSettings(
+  existing: StoredDexSettings | undefined,
+  input: DexSettingsUpdateInput
+): StoredDexSettings {
+  if (!input || typeof input !== "object" || Array.isArray(input)) {
+    throw new SettingsValidationError("Payload pengaturan DEX tidak valid.");
+  }
+
+  assertNoForbiddenDexSecretFields(input as Record<string, unknown>);
+
+  const heliusApiKey = resolveSecretFieldUpdate(
+    existing?.heliusApiKey,
+    input.heliusApiKey,
+    input.clearHeliusApiKey,
+    "Helius API Key"
+  );
+  const mobulaApiKey = resolveSecretFieldUpdate(
+    existing?.mobulaApiKey,
+    input.mobulaApiKey,
+    input.clearMobulaApiKey,
+    "Mobula API Key"
+  );
+  const jupiterApiKey = resolveSecretFieldUpdate(
+    existing?.jupiterApiKey,
+    input.jupiterApiKey,
+    input.clearJupiterApiKey,
+    "Jupiter API Key"
+  );
+  const telegramBotToken = resolveSecretFieldUpdate(
+    existing?.telegramBotToken,
+    input.telegramBotToken,
+    input.clearTelegramBotToken,
+    "Telegram Bot Token"
+  );
+
+  let heliusRpcUrl =
+    typeof existing?.heliusRpcUrl === "string"
+      ? existing.heliusRpcUrl.trim()
+      : "";
+  if (input.clearHeliusRpcUrl === true) {
+    heliusRpcUrl = "";
+  } else if (input.heliusRpcUrl !== undefined) {
+    if (typeof input.heliusRpcUrl !== "string") {
+      throw new SettingsValidationError("URL Helius RPC harus berupa teks.");
+    }
+    const trimmed = input.heliusRpcUrl.trim();
+    heliusRpcUrl = trimmed ? validateHeliusRpcUrl(trimmed) : "";
+  }
+
+  let discordWebhookUrl =
+    typeof existing?.discordWebhookUrl === "string"
+      ? existing.discordWebhookUrl.trim()
+      : "";
+  if (input.clearDiscordWebhookUrl === true) {
+    discordWebhookUrl = "";
+  } else if (input.discordWebhookUrl !== undefined) {
+    if (typeof input.discordWebhookUrl !== "string") {
+      throw new SettingsValidationError(
+        "Discord Webhook URL harus berupa teks."
+      );
+    }
+    const trimmed = input.discordWebhookUrl.trim();
+    if (trimmed.length > 0) {
+      discordWebhookUrl = validateWebhookUrl(trimmed);
+    }
+  }
+
+  let telegramChatId =
+    typeof existing?.telegramChatId === "string"
+      ? existing.telegramChatId.trim()
+      : "";
+  if (input.telegramChatId !== undefined) {
+    if (typeof input.telegramChatId !== "string") {
+      throw new SettingsValidationError("Telegram Chat ID harus berupa teks.");
+    }
+    const trimmed = input.telegramChatId.trim();
+    if (trimmed.length > 64) {
+      throw new SettingsValidationError(
+        "Telegram Chat ID maksimal 64 karakter."
+      );
+    }
+    telegramChatId = trimmed;
+  }
+
+  return {
+    heliusApiKey,
+    heliusRpcUrl,
+    mobulaApiKey,
+    jupiterApiKey,
+    telegramBotToken,
+    telegramChatId,
+    discordWebhookUrl,
+  };
+}
+
+export function saveDexSettings(
+  input: DexSettingsUpdateInput,
+  filePath?: string
+): DexSettingsPublic {
+  const stored = readStoredSettings(filePath);
+  const nextDex = mergeStoredDexSettings(stored?.dex, input);
+
+  const toSave: StoredAiSettings = {
+    ...(stored ?? {}),
+    dex: nextDex,
+    updatedAt: new Date().toISOString(),
+  };
+
+  writeStoredSettingsAtomic(toSave, filePath);
+  return buildPublicDexSettings(toSave);
+}
+
 function buildPublicSettings(stored: StoredAiSettings | null): AiSettingsPublic {
   const resolved = resolveAiSettingsFromStored(stored);
   const marketData = resolveMarketDataSettingsFromStored(stored);
@@ -394,6 +805,7 @@ function buildPublicSettings(stored: StoredAiSettings | null): AiSettingsPublic 
     marketDataProvider: marketData.provider,
     hasMarketDataApiKey: Boolean(marketData.apiKey),
     marketDataApiKeyMasked: maskApiKey(marketData.apiKey),
+    dex: buildPublicDexSettings(stored),
   };
 }
 
@@ -495,6 +907,11 @@ export function saveAiSettings(
     nextMarketDataApiKey = stored.marketDataApiKey.trim();
   }
 
+  const nextDex =
+    input.dex !== undefined
+      ? mergeStoredDexSettings(stored?.dex, input.dex)
+      : stored?.dex;
+
   const toSave: StoredAiSettings = {
     enabled,
     provider,
@@ -506,33 +923,11 @@ export function saveAiSettings(
     ...(nextMarketDataApiKey !== undefined
       ? { marketDataApiKey: nextMarketDataApiKey }
       : {}),
+    ...(nextDex !== undefined ? { dex: nextDex } : {}),
     updatedAt: new Date().toISOString(),
   };
 
-  // Atomic temp-file write + rename prevents partial/corrupt JSON reads under concurrent saves
-  const targetPath = getSettingsFilePath(filePath);
-  const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random()
-    .toString(36)
-    .slice(2, 8)}.tmp`;
-  try {
-    fs.writeFileSync(tmpPath, `${JSON.stringify(toSave, null, 2)}\n`, {
-      encoding: "utf8",
-      mode: 0o600,
-    });
-    fs.renameSync(tmpPath, targetPath);
-    try {
-      fs.chmodSync(targetPath, 0o600);
-    } catch {
-      // chmod may be a no-op on Windows
-    }
-  } catch (err) {
-    try {
-      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
-    } catch {
-      // ignore cleanup error
-    }
-    throw err;
-  }
+  writeStoredSettingsAtomic(toSave, filePath);
 
   return buildPublicSettings(toSave);
 }

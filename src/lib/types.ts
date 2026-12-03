@@ -1,3 +1,7 @@
+import type { DexSettingsPublic, DexSettingsUpdateInput } from "./dex/types";
+
+export type { DexSettingsPublic, DexSettingsUpdateInput };
+
 export type Horizon = "short_term" | "long_term";
 
 export type Currency = "IDR" | "USD";
@@ -318,6 +322,7 @@ export interface AiSettingsPublic {
   marketDataProvider?: MarketDataProvider;
   hasMarketDataApiKey?: boolean;
   marketDataApiKeyMasked?: string;
+  dex?: DexSettingsPublic;
 }
 
 export interface AiSettingsUpdateInput {
@@ -331,6 +336,7 @@ export interface AiSettingsUpdateInput {
   marketDataProvider?: MarketDataProvider;
   marketDataApiKey?: string;
   clearMarketDataApiKey?: boolean;
+  dex?: DexSettingsUpdateInput;
 }
 
 export interface AiAnalystOpinion {
