@@ -206,12 +206,15 @@ export function clampFilterConfig(
   const clampedFields: string[] = [];
 
   for (const key of FILTER_KEYS) {
-    const raw = partial[key];
-    if (raw === undefined) {
-      continue;
-    }
     const bound = DEX_FILTER_HARD_BOUNDS[key];
+    const hasPartial = partial[key] !== undefined;
+    const raw = hasPartial ? partial[key] : base[key];
     if (typeof raw !== "number" || !Number.isFinite(raw)) {
+      const fallback =
+        typeof base[key] === "number" && Number.isFinite(base[key])
+          ? Math.min(bound.max, Math.max(bound.min, base[key]))
+          : DEX_FILTER_PRESETS.conservative[key];
+      next[key] = fallback;
       clampedFields.push(key);
       continue;
     }

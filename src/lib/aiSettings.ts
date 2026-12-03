@@ -81,8 +81,12 @@ export function maskApiKey(key: string): string {
   return `${trimmed.slice(0, 6)}••••${trimmed.slice(-4)}`;
 }
 
+function normalizeHostname(hostname: string): string {
+  return hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
+}
+
 function isBlockedPrivateOrMetadataHost(hostname: string): boolean {
-  const h = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  const h = normalizeHostname(hostname);
   if (!h) return true;
   if (h === "localhost" || h === "127.0.0.1" || h === "::1") return false;
   if (h === "0.0.0.0" || h === "::" || h === "metadata.google.internal") {
@@ -173,11 +177,10 @@ export function isLocalhostBaseUrl(baseUrl: string): boolean {
     if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
       return false;
     }
-    const hostname = parsed.hostname.toLowerCase();
+    const hostname = normalizeHostname(parsed.hostname);
     return (
       hostname === "localhost" ||
       hostname === "127.0.0.1" ||
-      hostname === "[::1]" ||
       hostname === "::1"
     );
   } catch {
@@ -469,14 +472,17 @@ export function validateWebhookUrl(raw: string): string {
     );
   }
 
-  const hostLower = parsed.hostname.toLowerCase();
+  const hostLower = normalizeHostname(parsed.hostname);
   if (
     !parsed.host ||
+    !hostLower ||
     !hostLower.includes(".") ||
+    hostLower === "localhost" ||
+    hostLower.endsWith(".localhost") ||
     hostLower.endsWith(".local") ||
     hostLower.endsWith(".internal") ||
     isLocalhostBaseUrl(cleaned) ||
-    isBlockedPrivateOrMetadataHost(parsed.hostname)
+    isBlockedPrivateOrMetadataHost(hostLower)
   ) {
     throw new SettingsValidationError(
       "URL webhook tidak mengizinkan localhost, alamat jaringan privat, atau metadata internal."
@@ -523,7 +529,14 @@ function validateHeliusRpcUrl(raw: string): string {
     );
   }
 
-  if (!parsed.host || isBlockedPrivateOrMetadataHost(parsed.hostname)) {
+  const hostLower = normalizeHostname(parsed.hostname);
+  if (
+    !parsed.host ||
+    !hostLower ||
+    hostLower.endsWith(".local") ||
+    hostLower.endsWith(".internal") ||
+    isBlockedPrivateOrMetadataHost(hostLower)
+  ) {
     throw new SettingsValidationError(
       "URL Helius RPC tidak mengizinkan alamat jaringan privat atau metadata internal."
     );
@@ -551,17 +564,20 @@ function maskCustomRpcUrl(raw: string): string {
   if (!trimmed) return "";
   try {
     const parsed = new URL(trimmed);
-    const base = `${parsed.origin}${parsed.pathname === "/" ? "" : parsed.pathname}`;
-    if (!parsed.search) return base;
-    const maskedParams = new URLSearchParams();
-    for (const [k, v] of parsed.searchParams.entries()) {
-      if (/key|token|secret|auth/i.test(k)) {
-        maskedParams.set(k, "••••");
-      } else {
-        maskedParams.set(k, v);
-      }
-    }
-    return `${base}?${maskedParams.toString()}`;
+    const hasNonRootPath = parsed.pathname.split("/").some(Boolean);
+    const base = hasNonRootPath ? `${parsed.origin}/••••` : parsed.origin;
+    const entries = Array.from(parsed.searchParams.entries());
+    if (entries.length === 0) return base;
+    const formattedQuery = entries
+      .map(([k, v]) => {
+        const encKey = encodeURIComponent(k);
+        if (/key|token|secret|auth/i.test(k) || v.length >= 16) {
+          return `${encKey}=••••`;
+        }
+        return `${encKey}=${encodeURIComponent(v)}`;
+      })
+      .join("&");
+    return `${base}?${formattedQuery}`;
   } catch {
     return "••••";
   }
@@ -600,16 +616,17 @@ function resolveDexSettingsFromStored(
       ? dex.discordWebhookUrl.trim()
       : "";
 
+  const encodedHeliusKey = heliusApiKey ? encodeURIComponent(heliusApiKey) : "";
   const heliusRpcUrl = customRpcUrl
     ? customRpcUrl
-    : heliusApiKey
-      ? `https://mainnet.helius-rpc.com/?api-key=${heliusApiKey}`
+    : encodedHeliusKey
+      ? `https://mainnet.helius-rpc.com/?api-key=${encodedHeliusKey}`
       : "";
 
   const heliusWsUrl = customRpcUrl
     ? deriveWsUrlFromRpcUrl(customRpcUrl)
-    : heliusApiKey
-      ? `wss://mainnet.helius-rpc.com/?api-key=${heliusApiKey}`
+    : encodedHeliusKey
+      ? `wss://mainnet.helius-rpc.com/?api-key=${encodedHeliusKey}`
       : "";
 
   return {
@@ -724,7 +741,9 @@ function mergeStoredDexSettings(
       throw new SettingsValidationError("URL Helius RPC harus berupa teks.");
     }
     const trimmed = input.heliusRpcUrl.trim();
-    heliusRpcUrl = trimmed ? validateHeliusRpcUrl(trimmed) : "";
+    if (trimmed.length > 0) {
+      heliusRpcUrl = validateHeliusRpcUrl(trimmed);
+    }
   }
 
   let discordWebhookUrl =
@@ -820,6 +839,8 @@ export function saveAiSettings(
   if (!input || typeof input !== "object" || Array.isArray(input)) {
     throw new SettingsValidationError("Payload pengaturan AI tidak valid.");
   }
+
+  assertNoForbiddenDexSecretFields(input as Record<string, unknown>);
 
   const stored = readStoredSettings(filePath);
   const current = resolveAiSettingsFromStored(stored);

@@ -199,6 +199,21 @@ describe("DEX Presets & Constants", () => {
     assert.ok(inverted.config.maxTokenAgeMinutes >= inverted.config.minTokenAgeMinutes);
     assert.ok(inverted.clampedFields.includes("maxMarketCapUsd"));
     assert.ok(inverted.clampedFields.includes("maxTokenAgeMinutes"));
+
+    // Out-of-bounds base config values must also be clamped even when partial omits them
+    const corruptBase = {
+      ...base,
+      minLiquidityUsd: 100,
+      maxTop10HolderPct: 99,
+      maxRoundTripLossPct: 50,
+    };
+    const fromCorruptBase = clampFilterConfig({}, corruptBase);
+    assert.equal(fromCorruptBase.config.minLiquidityUsd, 5_000);
+    assert.equal(fromCorruptBase.config.maxTop10HolderPct, 60);
+    assert.equal(fromCorruptBase.config.maxRoundTripLossPct, 15);
+    assert.ok(fromCorruptBase.clampedFields.includes("minLiquidityUsd"));
+    assert.ok(fromCorruptBase.clampedFields.includes("maxTop10HolderPct"));
+    assert.ok(fromCorruptBase.clampedFields.includes("maxRoundTripLossPct"));
   });
 });
 
@@ -404,6 +419,123 @@ describe("DEX Local Settings & Security Isolation", () => {
       assert.equal(
         dexAfterAi.discordWebhookUrl,
         "https://discord.com/api/webhooks/42/xyz"
+      );
+    } finally {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    }
+  });
+
+  it("masks custom RPC query/path tokens cleanly, blocks trailing-dot/sub.localhost SSRF, preserves empty heliusRpcUrl, and rejects top-level private keys in saveAiSettings", () => {
+    const tmpFile = makeTempSettingsFile("hardening-r1");
+    try {
+      // 1. Custom RPC URL with query-param key must mask without percent-encoding ••••
+      const withQueryRpc = saveDexSettings(
+        {
+          heliusRpcUrl:
+            "https://mainnet.helius-rpc.com/?api-key=secret_query_key_123456&cluster=mainnet",
+        },
+        tmpFile
+      );
+      assert.equal(
+        withQueryRpc.heliusRpcUrlCustom,
+        "https://mainnet.helius-rpc.com?api-key=••••&cluster=mainnet"
+      );
+      assert.equal(withQueryRpc.heliusRpcUrlCustom.includes("%E2%80%A2"), false);
+      assert.equal(
+        withQueryRpc.heliusRpcUrlCustom.includes("secret_query_key_123456"),
+        false
+      );
+
+      // 2. Custom RPC URL with path-embedded token must mask non-root path segments
+      const withPathRpc = saveDexSettings(
+        {
+          heliusRpcUrl:
+            "https://solana-mainnet.g.alchemy.com/v2/alchemy_secret_token_999",
+        },
+        tmpFile
+      );
+      assert.equal(
+        withPathRpc.heliusRpcUrlCustom,
+        "https://solana-mainnet.g.alchemy.com/••••"
+      );
+      assert.equal(
+        withPathRpc.heliusRpcUrlCustom.includes("alchemy_secret_token_999"),
+        false
+      );
+      assert.equal(withPathRpc.heliusRpcUrlCustom.includes("/v2/"), false);
+
+      // 3. Passing heliusRpcUrl: "" without clearHeliusRpcUrl must preserve saved custom RPC URL
+      const afterEmptyRpc = saveDexSettings({ heliusRpcUrl: "" }, tmpFile);
+      assert.equal(
+        afterEmptyRpc.heliusRpcUrlCustom,
+        "https://solana-mainnet.g.alchemy.com/••••"
+      );
+      assert.equal(
+        getResolvedDexSettings(tmpFile).heliusRpcUrl,
+        "https://solana-mainnet.g.alchemy.com/v2/alchemy_secret_token_999"
+      );
+
+      // Explicit clearHeliusRpcUrl: true clears it cleanly
+      const afterClearRpc = saveDexSettings(
+        { clearHeliusRpcUrl: true },
+        tmpFile
+      );
+      assert.equal(afterClearRpc.heliusRpcUrlCustom, "");
+      assert.equal(getResolvedDexSettings(tmpFile).heliusRpcUrl, "");
+
+      // 4. Default Helius RPC/WS interpolation encodes special characters safely
+      saveDexSettings({ heliusApiKey: "key+with&special=chars" }, tmpFile);
+      const resolvedEncoded = getResolvedDexSettings(tmpFile);
+      assert.equal(
+        resolvedEncoded.heliusRpcUrl,
+        "https://mainnet.helius-rpc.com/?api-key=key%2Bwith%26special%3Dchars"
+      );
+      assert.equal(
+        resolvedEncoded.heliusWsUrl,
+        "wss://mainnet.helius-rpc.com/?api-key=key%2Bwith%26special%3Dchars"
+      );
+
+      // 5. SSRF trailing-dot & *.localhost & .local/.internal bypass regression checks
+      for (const badWebhook of [
+        "https://localhost./hook",
+        "https://sub.localhost/hook",
+        "https://sub.localhost./hook",
+        "https://metadata.google.internal./",
+        "https://printer.local./",
+      ]) {
+        assert.throws(
+          () => validateWebhookUrl(badWebhook),
+          SettingsValidationError,
+          `Expected validateWebhookUrl to reject ${badWebhook}`
+        );
+        assert.throws(
+          () => saveDexSettings({ discordWebhookUrl: badWebhook }, tmpFile),
+          SettingsValidationError,
+          `Expected saveDexSettings to reject webhook ${badWebhook}`
+        );
+      }
+
+      for (const badRpc of [
+        "https://metadata.google.internal./",
+        "https://printer.local./",
+      ]) {
+        assert.throws(
+          () => saveDexSettings({ heliusRpcUrl: badRpc }, tmpFile),
+          SettingsValidationError,
+          `Expected saveDexSettings to reject RPC ${badRpc}`
+        );
+      }
+
+      // 6. Top-level SOLANA_BOT_PRIVATE_KEY on saveAiSettings must throw SettingsValidationError
+      assert.throws(
+        () =>
+          saveAiSettings(
+            {
+              SOLANA_BOT_PRIVATE_KEY: "top_level_secret_should_throw",
+            } as unknown as Parameters<typeof saveAiSettings>[0],
+            tmpFile
+          ),
+        SettingsValidationError
       );
     } finally {
       if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
