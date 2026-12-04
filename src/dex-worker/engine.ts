@@ -21,6 +21,7 @@ import { DexDatabase } from "../lib/dex/db";
 import { evaluatePreFilter } from "../lib/dex/filter";
 import { runDexLlmGate } from "../lib/dex/llmGate";
 import { sendDexNotification } from "../lib/dex/notifier";
+import { buildDexSnapshotFromDb } from "../lib/dex/snapshot";
 import {
   computeApprovalDriftPct,
   computeModeDailyPnlSol,
@@ -64,7 +65,6 @@ import type {
   DexScanEvent,
   DexScanSource,
   DexSseMessage,
-  DexWalletPublicStatus,
   HeliusOnChainCheckResult,
   JupiterQuoteResponse,
   MobulaSecurityResult,
@@ -3262,58 +3262,20 @@ export class DexBotEngine {
   // ===========================================================================
 
   getSnapshot(): DexDashboardSnapshot {
-    const dayKey = this.todayKey();
-    const config = this.db.getConfig();
-    const paperState = this.db.getModeState("paper", dayKey);
-    const liveState = this.db.getModeState("live", dayKey);
-    const positions = this.db.listPositions();
-    const closedTrades = this.db.listClosedTrades({ limit: 200 });
-
-    const paperDailyPnl = computeModeDailyPnlSol({
-      mode: "paper",
-      dayKey,
-      closedTradesToday: closedTrades,
-      openAndParkedPositions: positions,
-    });
-    const liveDailyPnl = computeModeDailyPnlSol({
-      mode: "live",
-      dayKey,
-      closedTradesToday: closedTrades,
-      openAndParkedPositions: positions,
-    });
-
-    const walletStatus: DexWalletPublicStatus = {
-      configured: this.walletLoaded.configured,
-      publicKey: this.walletLoaded.publicKey,
-      balanceSol: this.cachedWalletBalanceSol,
-      ...(this.walletLoaded.error ? { error: this.walletLoaded.error } : {}),
-    };
-
-    return {
+    return buildDexSnapshotFromDb(this.db, {
       workerOnline: true,
       scannerRunning: this.scannerRunning,
       positionMonitorActive: this.positionMonitorActive,
       heliusWsConnected: this.triggerManager.isHeliusWsConnected(),
       solUsdPrice: this.cachedSolUsdPrice,
-      config,
-      modeStates: {
-        paper: paperState,
-        live: liveState,
+      walletStatus: {
+        configured: this.walletLoaded.configured,
+        publicKey: this.walletLoaded.publicKey,
+        balanceSol: this.cachedWalletBalanceSol,
+        ...(this.walletLoaded.error ? { error: this.walletLoaded.error } : {}),
       },
-      dailyPnl: {
-        paper: paperDailyPnl,
-        live: liveDailyPnl,
-      },
-      walletStatus,
-      positions,
-      pendingApprovals: this.db.listPendingApprovals("PENDING"),
-      recentScanEvents: this.db.listScanEvents(100),
-      closedTrades,
-      filterVersions: this.db.listFilterVersions(50),
-      learningProposals: this.db.listLearningProposals(25),
-      lessons: this.db.listLessons(false),
-      updatedAt: this.nowIso(),
-    };
+      nowMs: this.now(),
+    });
   }
 }
 

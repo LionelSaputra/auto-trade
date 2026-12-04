@@ -645,6 +645,18 @@ export function getResolvedDexSettings(filePath?: string): DexResolvedSettings {
   return resolveDexSettingsFromStored(readStoredSettings(filePath));
 }
 
+/** Resolves DEX settings with an unsaved form draft applied in memory (for "Tes Koneksi"). */
+export function resolveDexSettingsWithDraft(
+  draft: DexSettingsUpdateInput,
+  filePath?: string
+): DexResolvedSettings {
+  const stored = readStoredSettings(filePath);
+  return resolveDexSettingsFromStored({
+    ...(stored ?? {}),
+    dex: mergeStoredDexSettings(stored?.dex, draft),
+  } as StoredAiSettings);
+}
+
 function buildPublicDexSettings(
   stored: StoredAiSettings | null
 ): DexSettingsPublic {

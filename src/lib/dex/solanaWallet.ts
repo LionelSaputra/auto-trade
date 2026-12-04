@@ -191,6 +191,43 @@ function redactRpcUrl(rawUrl: string): string {
   }
 }
 
+/** Reads a wallet SOL balance (public data). Errors never include the RPC api-key. */
+export async function fetchWalletSolBalance(
+  rpcUrl: string,
+  walletPubkey: string,
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = 6_000
+): Promise<number> {
+  const label = redactRpcUrl(rpcUrl);
+  let res: Response;
+  try {
+    res = await fetchImpl(rpcUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "getBalance",
+        params: [walletPubkey, { commitment: "confirmed" }],
+      }),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+  } catch {
+    throw new Error(`RPC getBalance (${label}) gagal dihubungi atau timeout.`);
+  }
+  if (!res.ok) {
+    throw new Error(`RPC getBalance (${label}) gagal (HTTP ${res.status}).`);
+  }
+  const payload = (await res.json().catch(() => null)) as {
+    result?: { value?: unknown };
+  } | null;
+  const lamports = payload?.result?.value;
+  if (typeof lamports !== "number" || !Number.isFinite(lamports)) {
+    throw new Error(`RPC getBalance (${label}) mengembalikan respons tidak valid.`);
+  }
+  return lamports / LAMPORTS_PER_SOL;
+}
+
 function parsePublicKeyStrict(value: string, label: string): PublicKey {
   if (typeof value !== "string" || value.trim().length === 0) {
     throw new Error(`${label} tidak boleh kosong.`);

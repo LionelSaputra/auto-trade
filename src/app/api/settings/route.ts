@@ -2,12 +2,15 @@ import { NextResponse } from "next/server";
 import {
   getPublicAiSettings,
   saveAiSettings,
+  saveDexSettings,
   SettingsValidationError,
 } from "@/lib/aiSettings";
+import type { DexSettingsUpdateInput } from "@/lib/dex/types";
 import { parseSameOriginJson } from "@/lib/requestGuard";
 import type { AiSettingsPublic, AiSettingsUpdateInput } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
+export const runtime = "nodejs";
 
 export async function GET(): Promise<NextResponse> {
   const settings: AiSettingsPublic = getPublicAiSettings();
@@ -26,6 +29,12 @@ export async function POST(request: Request): Promise<NextResponse> {
   }
 
   try {
+    // DEX-tab save: touch only the dex block so env-derived AI values are never persisted.
+    const keys = Object.keys(parsed.data);
+    if (keys.length === 1 && keys[0] === "dex") {
+      saveDexSettings(parsed.data.dex as DexSettingsUpdateInput);
+      return NextResponse.json(getPublicAiSettings(), { status: 200 });
+    }
     const saved: AiSettingsPublic = saveAiSettings(
       parsed.data as AiSettingsUpdateInput
     );
