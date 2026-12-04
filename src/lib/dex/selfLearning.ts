@@ -1125,3 +1125,60 @@ export function rollbackFilterVersion(
     config: restoredConfig,
   };
 }
+
+export type LearningDbOpResult = { ok: true } | { ok: false; error: string };
+
+export function dismissLearningProposal(
+  db: DexDatabase,
+  proposalId: string
+): LearningDbOpResult {
+  const proposal = db
+    .listLearningProposals(10_000)
+    .find((p) => p.id === proposalId);
+  if (!proposal) {
+    return { ok: false, error: "Proposal AI Self-Learning tidak ditemukan." };
+  }
+  if (proposal.status !== "PENDING") {
+    return {
+      ok: false,
+      error: `Proposal tidak dapat ditolak karena sudah berstatus ${proposal.status}.`,
+    };
+  }
+  db.updateLearningProposalStatus(proposalId, "DISMISSED");
+  return { ok: true };
+}
+
+export function setLessonEnabled(
+  db: DexDatabase,
+  lessonId: string,
+  enabled: boolean
+): LearningDbOpResult {
+  const lessons = db.listLessons(false);
+  const lesson = lessons.find((l) => l.id === lessonId);
+  if (!lesson) {
+    return { ok: false, error: "Lesson tidak ditemukan." };
+  }
+  if (
+    enabled &&
+    !lesson.enabled &&
+    lessons.filter((l) => l.enabled).length >= MAX_ENABLED_LESSONS
+  ) {
+    return {
+      ok: false,
+      error: `Maksimal ${MAX_ENABLED_LESSONS} lesson aktif. Nonaktifkan lesson lain terlebih dahulu.`,
+    };
+  }
+  db.setLessonEnabled(lessonId, enabled);
+  return { ok: true };
+}
+
+export function deleteLesson(
+  db: DexDatabase,
+  lessonId: string
+): LearningDbOpResult {
+  if (!db.listLessons(false).some((l) => l.id === lessonId)) {
+    return { ok: false, error: "Lesson tidak ditemukan." };
+  }
+  db.deleteLesson(lessonId);
+  return { ok: true };
+}
