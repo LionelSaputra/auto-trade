@@ -985,8 +985,14 @@ describe("reconcileLivePositionsOnChain", () => {
 
     const mockFetch: typeof fetch = async (_input, init) => {
       const body = JSON.parse(String(init?.body ?? "{}")) as {
-        params: [string, { programId: string }, { encoding: string }];
+        params: [
+          string,
+          { programId: string },
+          { encoding: string; commitment?: string },
+        ];
       };
+      // Default 'finalized' would hide an ATA created seconds ago and fake a -100% close.
+      assert.equal(body.params[2].commitment, "confirmed");
       const progId = body.params[1].programId;
 
       const value =

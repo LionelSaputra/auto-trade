@@ -683,7 +683,8 @@ async function fetchOwnerTokenAccountsForProgram(params: {
         params: [
           params.walletPubkey,
           { programId: params.tokenProgramId },
-          { encoding: "jsonParsed" },
+          // Default 'finalized' lags ~13 s: a just-bought ATA would read as 0 and be written off.
+          { encoding: "jsonParsed", commitment: "confirmed" },
         ],
       }),
       signal: controller.signal,

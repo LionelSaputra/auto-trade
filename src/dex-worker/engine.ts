@@ -21,7 +21,7 @@ import { DexDatabase } from "../lib/dex/db";
 import { evaluatePreFilter } from "../lib/dex/filter";
 import { runDexLlmGate } from "../lib/dex/llmGate";
 import { sendDexNotification } from "../lib/dex/notifier";
-import { buildDexSnapshotFromDb } from "../lib/dex/snapshot";
+import { buildDexSnapshotFromDb, listTodayClosedTrades } from "../lib/dex/snapshot";
 import {
   computeApprovalDriftPct,
   computeModeDailyPnlSol,
@@ -51,6 +51,7 @@ import {
   type AtaExtensionEntry,
   type BurnerKeypairLoadResult,
   type ConfirmedSwapTxResult,
+  type ParsedSwapBalances,
 } from "../lib/dex/solanaWallet";
 import type {
   DexClosedTrade,
@@ -62,6 +63,7 @@ import type {
   DexPendingApproval,
   DexPosition,
   DexPresetId,
+  DexRiskConfig,
   DexScanEvent,
   DexScanSource,
   DexSseMessage,
@@ -77,20 +79,40 @@ const MAX_EXIT_RETRIES = 3;
 const DEFAULT_CONFIRM_POLL_MS = 1_000;
 // Long enough to outlive the ~60-90s blockhash window, so a "timeout" is rare.
 const DEFAULT_CONFIRM_MAX_ATTEMPTS = 90;
+// A sell still not_found this long after it was persisted is past its ~60-90s blockhash window.
+const PENDING_EXIT_EXPIRY_MS = 150_000;
+// A fresh buy's ATA can still read as empty on a lagging RPC node: never write it off this early.
+const EXTERNAL_CLOSE_GRACE_MS = 60_000;
+const EXIT_BLOCKED_ALERT_INTERVAL_MS = 5 * 60_000;
+// A rug's sell quote stays no-route: park only after this many monitor ticks so one Jupiter blip never parks.
+const NO_ROUTE_PARK_TICKS = 3;
+// ...and only once no-route lasted this long, so a Jupiter routing incident never parks (and charges -100% for) healthy rows.
+const NO_ROUTE_PARK_MIN_MS = 180_000;
+// A parked UNSELLABLE row is re-quoted at most this often; a real quote puts it back under TP/SL.
+const NO_ROUTE_REPROBE_MS = 60_000;
+const UNSELLABLE_RECHECK_NOTE =
+  "TP/SL dijeda; rute jual dicek ulang tiap menit dan posisi dibuka lagi otomatis bila rute kembali. Atau gunakan Coba Jual Lagi / Tandai Rug (-100%).";
+const SCAN_EVENT_PRUNE_INTERVAL_MS = 60 * 60_000;
+const SOL_USD_REFRESH_MS = 5 * 60_000;
 const DEFAULT_RPC_TIMEOUT_MS = 10_000;
 const DEFAULT_SHUTDOWN_DRAIN_MS = 8_000;
 const SHUTTING_DOWN_ERROR = "Worker DEX sedang dimatikan.";
+// Note an APPROVING row gets right before its buy is sent: boot alerts on such a buy that was never recorded.
+const BUY_SENT_NOTE = "Tx beli terkirim: ";
 const PARKED_EXIT_STATUSES: ReadonlySet<DexPosition["status"]> = new Set([
   "EXIT_FAILED",
   "UNSELLABLE",
 ]);
 const NO_ROUTE_ERROR_RE =
-  /no[\s_-]*route|could not find any route|route not found|not[\s_-]*tradable|zero[\s_-]*liq|insufficient[\s_-]*liq|outAmount.*nol|unsellable|token_not_tradable/i;
+  /no[\s_-]*route|could not find any route|route not found|not[\s_-]*tradable|zero[\s_-]*liq|insufficient[\s_-]*liq|outAmount nol|unsellable|token_not_tradable/i;
 
 export interface SignatureStatusResult {
   status: "confirmed" | "finalized" | "failed" | "not_found";
   err?: unknown;
 }
+
+/** landed = sell booked; not_landed = nothing pending (row free to sell); unknown = row left untouched. */
+type PendingExitOutcome = "landed" | "not_landed" | "unknown";
 
 export interface TokenAccountBalanceInfo {
   amountRaw: string;
@@ -485,12 +507,21 @@ export class DexBotEngine {
   };
   private cachedWalletBalanceSol: number | null = null;
   private cachedSolUsdPrice: number | null = null;
+  private solUsdRefreshedAtMs = 0;
+  private scanEventsPrunedAtMs = 0;
 
   private readonly sseSubscribers = new Set<(msg: DexSseMessage) => void>();
   private readonly inflightCandidateMints = new Set<string>();
   private readonly inflightPositionExits = new Set<string>();
+  private readonly exitBlockedAlertAt = new Map<string, number>();
+  /** Consecutive monitor ticks whose sell quote said "no route" (and when that began), per OPEN position. */
+  private readonly noRouteTicks = new Map<string, { ticks: number; sinceMs: number }>();
+  /** Last sell-route probe of each parked UNSELLABLE position (first sighting counts as one). */
+  private readonly unsellableProbeAt = new Map<string, number>();
   /** Async operations (buys, exits, monitor ticks) that shutdown() must let finish before closing the DB. */
   private readonly pendingOps = new Set<Promise<unknown>>();
+  /** Tail of the live-buy queue: one live buy at a time, from its risk re-check to its position insert. */
+  private liveEntryChain: Promise<void> = Promise.resolve();
 
   constructor(options: DexBotEngineOptions = {}) {
     if (options.db) {
@@ -534,6 +565,9 @@ export class DexBotEngine {
     const initialConfig = this.db.getConfig();
     this.triggerManager = new TriggerManager({
       config: initialConfig.trigger,
+      // WS pools are brand new: hold them until they can pass the live minTokenAgeMinutes filter.
+      getStabilizationDelayMs: () =>
+        Math.max(15_000, this.db.getConfig().filter.minTokenAgeMinutes * 60_000 + 5_000),
       getHeliusWsUrl: () =>
         getResolvedDexSettings(this.settingsFilePath).heliusWsUrl,
       onCandidates: async (candidates) => {
@@ -652,11 +686,14 @@ export class DexBotEngine {
     // Expire stale pending approvals & prune scan_events (20,000 rows / 14 days)
     this.db.expireStaleApprovals(this.nowIso());
     this.db.pruneScanEvents(20_000, 14);
+    this.scanEventsPrunedAtMs = this.now();
 
     // Load burner wallet strictly from env (never persisted)
     this.walletLoaded = loadBurnerKeypairFromEnv(this.env);
 
     const settings = this.getSettings();
+    // Before reconcile, so positions are exactly as the previous worker left them.
+    await this.recoverInterruptedBuys(settings.heliusRpcUrl);
     if (
       this.walletLoaded.configured &&
       this.walletLoaded.publicKey &&
@@ -682,15 +719,7 @@ export class DexBotEngine {
       }
     }
 
-    // Best-effort informational SOL/USD price
-    try {
-      const solUsd = await this.clients.fetchSolUsdPrice(this.fetchImpl);
-      if (solUsd !== null && Number.isFinite(solUsd) && solUsd > 0) {
-        this.cachedSolUsdPrice = solUsd;
-      }
-    } catch {
-      // Non-fatal
-    }
+    await this.refreshSolUsdPrice();
 
     // Ensure both mode states exist for today and evaluate kill-switches
     this.refreshModeKillSwitch("paper");
@@ -699,6 +728,86 @@ export class DexBotEngine {
     // Immediately start 24/7 PositionMonitor across ALL open Paper & Live positions
     this.startPositionMonitor();
     this.broadcastSnapshot();
+  }
+
+  /** Best-effort informational SOL/USD price (display only, never in the kill-switch path). */
+  private async refreshSolUsdPrice(): Promise<void> {
+    this.solUsdRefreshedAtMs = this.now();
+    try {
+      const solUsd = await this.clients.fetchSolUsdPrice(this.fetchImpl);
+      if (solUsd !== null && Number.isFinite(solUsd) && solUsd > 0) {
+        this.cachedSolUsdPrice = solUsd;
+      }
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  /** Boot: every APPROVING row is a live buy the last worker never finished. Alert-only: never buys or sells. */
+  private async recoverInterruptedBuys(rpcUrl: string): Promise<void> {
+    for (const item of this.db.listPendingApprovals("APPROVING")) {
+      const sig = item.note?.startsWith(BUY_SENT_NOTE)
+        ? item.note.slice(BUY_SENT_NOTE.length)
+        : "";
+      if (!sig) {
+        this.db.resolvePendingApproval(
+          item.id,
+          "FAILED",
+          "Worker berhenti sebelum transaksi beli dikirim."
+        );
+        continue;
+      }
+      if (
+        this.db.listPositions({ mode: "live" }).some((p) => p.entryTxSig === sig)
+      ) {
+        this.db.resolvePendingApproval(item.id, "APPROVED", `Terkonfirmasi (tx: ${sig})`);
+        continue;
+      }
+      let status: SignatureStatusResult["status"] | null = null;
+      try {
+        status = (await this.clients.getSignatureStatus(rpcUrl, sig)).status;
+      } catch {
+        // Unknown outcome: alerted below like a landed one
+      }
+      if (status === "failed") {
+        this.db.resolvePendingApproval(
+          item.id,
+          "FAILED",
+          `Transaksi beli gagal on-chain (tx: ${sig}).`
+        );
+        continue;
+      }
+      const message =
+        status === "confirmed" || status === "finalized"
+          ? `Beli Live ${item.symbol} terkonfirmasi on-chain (tx: ${sig}), tetapi worker berhenti sebelum posisinya tercatat: token ada di burner wallet TANPA SL/TP. Jual manual.`
+          : `Status beli Live ${item.symbol} (tx: ${sig}) tidak diketahui karena worker berhenti. Cek Solscan: jika terisi, token ada di burner wallet TANPA SL/TP. Jual manual.`;
+      this.db.resolvePendingApproval(item.id, "FAILED", message);
+      const title = `Beli Live ${item.symbol} tidak dilacak bot`;
+      // Boot runs before any SSE subscriber exists: also leave it in the Live Feed and the worker log.
+      console.error(`[dex-worker] ${title}: ${message}`);
+      this.recordScanEvent({
+        mint: item.mint,
+        symbol: item.symbol,
+        name: item.name,
+        source: item.metrics.source ?? "dexscreener_profile",
+        stage: "EXECUTED",
+        mode: "live",
+        reasons: [message],
+        metrics: item.metrics,
+        safety: item.safety,
+        llm: item.llm,
+      });
+      this.emitSse({
+        type: "alert",
+        payload: { level: "error", title, message },
+        timestamp: this.nowIso(),
+      });
+      this.notifyAsync({
+        kind: "UNSELLABLE",
+        title,
+        lines: [`Mint: ${item.mint}`, message],
+      });
+    }
   }
 
   private async reconcileLivePositionsInternal(
@@ -719,12 +828,14 @@ export class DexBotEngine {
         const pos = posMap.get(rec.positionId);
         if (!pos) continue;
 
-        if (rec.action === "RESUME_PENDING_TX" && pos.pendingTxSig) {
-          await this.resumePendingExitTx(pos, rpcUrl, walletPubkey);
+        // A row holding a sell signature (EXITING or parked) is settled by that tx, never by its balance.
+        if (pos.pendingTxSig || pos.status === "EXITING") {
+          await this.settlePendingExitTx(pos, rpcUrl, walletPubkey);
           continue;
         }
 
         if (rec.action === "MARK_EXTERNALLY_CLOSED") {
+          if (this.isWithinExternalCloseGrace(pos)) continue;
           const remainingEntrySol = computeRemainingEntrySol(pos);
           const closedAt = this.nowIso();
           const holdMinutes = Math.max(
@@ -797,114 +908,138 @@ export class DexBotEngine {
     }
   }
 
+  /** Monitor contract: never sends; books a landed sell, reopens a provably dead one, else leaves the row untouched. */
   private async resumePendingExitTx(
+    positionId: string
+  ): Promise<PendingExitOutcome> {
+    const rpcUrl = this.getSettings().heliusRpcUrl;
+    const walletPubkey = this.walletLoaded.publicKey;
+    if (!rpcUrl || !walletPubkey || this.inflightPositionExits.has(positionId)) {
+      return "unknown";
+    }
+    this.inflightPositionExits.add(positionId);
+    try {
+      const pos = this.db.getPosition(positionId);
+      return pos
+        ? await this.settlePendingExitTx(pos, rpcUrl, walletPubkey)
+        : "unknown";
+    } finally {
+      this.inflightPositionExits.delete(positionId);
+    }
+  }
+
+  /** Caller holds the position's exit lock (or is booting). Clears pendingTxSig only once it provably cannot land. */
+  private async settlePendingExitTx(
     pos: DexPosition,
     rpcUrl: string,
     walletPubkey: string
-  ): Promise<void> {
-    if (!pos.pendingTxSig) return;
-    try {
-      const status = await this.clients.getSignatureStatus(
-        rpcUrl,
-        pos.pendingTxSig
-      );
-      if (status.status === "confirmed" || status.status === "finalized") {
-        const tx = await this.clients.getTransaction(rpcUrl, pos.pendingTxSig);
-        if (tx) {
-          const parsed = this.clients.parseConfirmedSwapBalances(
-            tx,
-            walletPubkey,
-            pos.mint
-          );
-          const postRaw = BigInt(parsed.postTokenAmountRaw);
-          const remainingEntrySol = computeRemainingEntrySol(pos);
-          const closedAt = this.nowIso();
-          const holdMinutes = Math.max(
-            0,
-            (Date.parse(closedAt) - Date.parse(pos.openedAt)) / 60_000
-          );
-
-          if (postRaw === 0n) {
-            const rentInfo = await this.tryAutoCloseEmptyAta(
-              pos,
-              rpcUrl,
-              walletPubkey
-            );
-            const exitSol = roundSol(
-              parsed.netSolDeltaSol + rentInfo.rentRecoveredSol
-            );
-            const realizedPnlSol = roundSol(exitSol - remainingEntrySol);
-            const realizedPnlPct =
-              remainingEntrySol > 0
-                ? roundPct((realizedPnlSol / remainingEntrySol) * 100)
-                : 0;
-            const closed: DexClosedTrade = {
-              id: crypto.randomUUID(),
-              positionId: pos.id,
-              mode: "live",
-              mint: pos.mint,
-              symbol: pos.symbol,
-              name: pos.name,
-              isPartialSlice: false,
-              soldTokenAmount: pos.remainingTokenAmount,
-              entrySol: remainingEntrySol,
-              grossExitSol: roundSol(
-                Math.max(0, parsed.netSolDeltaSol + parsed.feeSol)
-              ),
-              feesSol: roundSol(parsed.feeSol),
-              rentRecoveredSol: rentInfo.rentRecoveredSol,
-              exitSol,
-              realizedPnlSol,
-              realizedPnlPct,
-              maePct: pos.lowestPnlPct,
-              mfePct: pos.peakPnlPct,
-              holdMinutes: roundPct(holdMinutes),
-              exitReason: "Exit Confirmed On-Chain (Resumed After Restart)",
-              entryTxSig: pos.entryTxSig,
-              exitTxSig: pos.pendingTxSig,
-              ataClosed: rentInfo.ataClosed,
-              entrySnapshot: pos.entrySnapshot,
-              openedAt: pos.openedAt,
-              closedAt,
-            };
-            this.db.insertClosedTrade(closed);
-            this.db.deletePosition(pos.id);
-            this.recordClosedOutcomeStreak("live", realizedPnlSol);
-            this.emitSse({
-              type: "trade_closed",
-              payload: closed,
-              timestamp: closedAt,
-            });
-            return;
-          }
-
-          // Partial or remaining tokens still exist on-chain
-          this.db.upsertPosition({
-            ...pos,
-            status: "OPEN",
-            pendingTxSig: null,
-            remainingTokenAmount: parsed.postTokenAmountRaw,
-            updatedAt: closedAt,
-          });
-          return;
-        }
+  ): Promise<PendingExitOutcome> {
+    const sig = pos.pendingTxSig;
+    if (sig) {
+      let status: SignatureStatusResult["status"];
+      try {
+        status = (await this.clients.getSignatureStatus(rpcUrl, sig)).status;
+      } catch {
+        return "unknown";
       }
+      // updatedAt is written when the signature is persisted; a NaN age stays "young" (fail-safe).
+      const sigIsOld =
+        this.now() - Date.parse(pos.updatedAt) >= PENDING_EXIT_EXPIRY_MS;
+      if (status === "confirmed" || status === "finalized") {
+        return (await this.bookResumedExit(pos, sig, rpcUrl, walletPubkey, sigIsOld))
+          ? "landed"
+          : "unknown";
+      }
+      if (status !== "failed" && !sigIsOld) {
+        return "unknown";
+      }
+    }
+    if (sig || pos.status === "EXITING") {
+      this.db.upsertPosition({
+        ...pos,
+        status: pos.status === "EXITING" ? "OPEN" : pos.status,
+        pendingTxSig: null,
+        updatedAt: this.nowIso(),
+      });
+    }
+    return "not_landed";
+  }
 
-      // Pending tx failed or dropped: restore OPEN so PositionMonitor can re-evaluate
-      this.db.upsertPosition({
-        ...pos,
-        status: "OPEN",
-        pendingTxSig: null,
-        updatedAt: this.nowIso(),
-      });
+  /** Books a confirmed pending sell; false = fill not readable yet, so the caller leaves the row untouched. */
+  private async bookResumedExit(
+    pos: DexPosition,
+    sig: string,
+    rpcUrl: string,
+    walletPubkey: string,
+    allowEstimate: boolean
+  ): Promise<boolean> {
+    const remainingBefore = BigInt(pos.remainingTokenAmount || "0");
+    const fill = await this.readConfirmedFill(rpcUrl, sig, walletPubkey, pos.mint);
+    let soldRaw = fill ? -BigInt(fill.tokenDeltaRaw) : 0n;
+    let netSolDeltaSol = fill?.netSolDeltaSol ?? 0;
+    let feeSol = fill?.feeSol ?? 0;
+    let postTokenAmountRaw = fill?.postTokenAmountRaw ?? "0";
+    let reason = "Exit Confirmed On-Chain (Resumed Pending Tx)";
+    if (soldRaw <= 0n) {
+      // Tx still unreadable: wait while young, then size the sell from the wallet balance at the last quote value.
+      if (!allowEstimate) return false;
+      let onChainRaw: bigint | null = null;
+      try {
+        const [rec] = await this.clients.reconcileLivePositionsOnChain({
+          positions: [{ ...pos, status: "OPEN", pendingTxSig: null }],
+          rpcUrl,
+          walletPubkey,
+          fetchImpl: this.fetchImpl,
+        });
+        if (rec?.onChainAmountRaw !== undefined) {
+          onChainRaw = BigInt(rec.onChainAmountRaw);
+        }
+      } catch {
+        // Balance unreadable too: a later pass retries.
+      }
+      if (onChainRaw === null || onChainRaw >= remainingBefore) return false;
+      soldRaw = remainingBefore - onChainRaw;
+      postTokenAmountRaw = onChainRaw.toString();
+      netSolDeltaSol =
+        (pos.currentValueSol * Number(soldRaw)) / Number(remainingBefore);
+      feeSol = 0;
+      reason =
+        "Exit Confirmed On-Chain (Resumed Pending Tx, estimated from balance)";
+    }
+    if (soldRaw > remainingBefore) soldRaw = remainingBefore;
+    const config = this.db.getConfig();
+    await this.bookConfirmedLiveExit({
+      pos,
+      txSig: sig,
+      soldRaw,
+      isFullClose: soldRaw === remainingBefore,
+      netSolDeltaSol,
+      feeSol,
+      postTokenAmountRaw,
+      reason,
+      // Only TP1 sells part of a live position: mirror its breakeven SL and trailing arm.
+      nextStopLossPct: Math.max(pos.stopLossPct, config.exit.breakevenOffsetPct),
+      nextTrailingActive: config.exit.trailingStopEnabled,
+      rpcUrl,
+      walletPubkey,
+    });
+    return true;
+  }
+
+  /** Parsed fill of a confirmed swap, or null when the tx is not readable (the sell landed: never resend). */
+  private async readConfirmedFill(
+    rpcUrl: string,
+    sig: string,
+    walletPubkey: string,
+    mint: string
+  ): Promise<ParsedSwapBalances | null> {
+    try {
+      const tx = await this.clients.getTransaction(rpcUrl, sig);
+      return tx
+        ? this.clients.parseConfirmedSwapBalances(tx, walletPubkey, mint)
+        : null;
     } catch {
-      // Leave position recoverable on next attempt
-      this.db.upsertPosition({
-        ...pos,
-        status: "OPEN",
-        pendingTxSig: null,
-        updatedAt: this.nowIso(),
-      });
+      return null;
     }
   }
 
@@ -1011,6 +1146,12 @@ export class DexBotEngine {
       const config = this.db.getConfig();
       const mode = config.mode;
       const settings = this.getSettings();
+      // Shutdown, Stop or a mode switch during the Stage 3/4 awaits cancels the entry (only a Stop after start counts).
+      const scannerWasRunning = this.scannerRunning;
+      const entryStale = () =>
+        this.shutdownCalled ||
+        (scannerWasRunning && !this.scannerRunning) ||
+        this.db.getConfig().mode !== mode;
 
       // Stage 2: Fast in-memory DexScreener Pre-Filter (zero downstream API calls on fail)
       const preFilter = evaluatePreFilter(pair, config.filter, this.now());
@@ -1023,6 +1164,31 @@ export class DexBotEngine {
           stage: "FILTER_REJECTED",
           mode,
           reasons: preFilter.failedRules,
+          metrics: pair,
+          safety: null,
+          llm: null,
+        });
+      }
+
+      // Cheap local guardrails before the paid Stage 3/4 calls (the live balance needs RPC: Stage 5 reads it).
+      const earlyRiskReason =
+        mode === "live" && !this.walletLoaded.publicKey
+          ? "Burner wallet SOLANA_BOT_PRIVATE_KEY belum dikonfigurasi di .env.local."
+          : this.entryRiskReason(
+              mode,
+              mint,
+              config.risk,
+              mode === "live" ? Number.MAX_VALUE : config.paperBalanceSol
+            );
+      if (earlyRiskReason) {
+        return this.recordScanEvent({
+          mint,
+          symbol: pair.symbol,
+          name: pair.name,
+          source,
+          stage: "SKIPPED_RISK",
+          mode,
+          reasons: [earlyRiskReason],
           metrics: pair,
           safety: null,
           llm: null,
@@ -1184,53 +1350,35 @@ export class DexBotEngine {
         });
       }
 
-      // Stage 5: Pre-Entry Risk Guardrails (strictly isolated per mode)
-      this.refreshModeKillSwitch(mode);
-      const modeState = this.db.getModeState(mode, this.todayKey());
-      const modePositions = this.db.listPositions({ mode });
-      const lastTradedAtIso = this.db.getLastTradedAt(mode, mint);
-
-      let availableSol = config.paperBalanceSol;
-      if (mode === "live") {
-        if (!this.walletLoaded.configured || !this.walletLoaded.publicKey) {
-          return this.recordScanEvent({
-            mint,
-            symbol: pair.symbol,
-            name: pair.name,
-            source,
-            stage: "SKIPPED_RISK",
-            mode,
-            reasons: [
-              "Burner wallet SOLANA_BOT_PRIVATE_KEY belum dikonfigurasi di .env.local.",
-            ],
-            metrics: pair,
-            safety,
-            llm: llmRes.verdict,
-          });
-        }
-        try {
-          availableSol = await this.clients.getWalletSolBalance(
-            settings.heliusRpcUrl,
-            this.walletLoaded.publicKey
-          );
-          this.cachedWalletBalanceSol = availableSol;
-        } catch {
-          availableSol = this.cachedWalletBalanceSol ?? 0;
+      // Stage 5: Pre-Entry Risk Guardrails (strictly isolated per mode) on config and balances as they are now
+      const latest = this.db.getConfig();
+      let riskReason: string | null;
+      if (entryStale()) {
+        riskReason = "Scanner dihentikan / mode berubah sebelum entry.";
+      } else if (mode === "paper") {
+        // Fresh balance at the size actually bought, in the same synchronous step as the debit below.
+        riskReason = this.entryRiskReason(
+          "paper",
+          mint,
+          { ...latest.risk, paperTradeSizeSol: tradeSizeSol },
+          latest.paperBalanceSol
+        );
+      } else if (!this.walletLoaded.publicKey) {
+        riskReason =
+          "Burner wallet SOLANA_BOT_PRIVATE_KEY belum dikonfigurasi di .env.local.";
+      } else {
+        riskReason = await this.liveEntryRiskReason(
+          mint,
+          tradeSizeSol,
+          settings.heliusRpcUrl,
+          this.walletLoaded.publicKey
+        );
+        if (!riskReason && entryStale()) {
+          riskReason = "Scanner dihentikan / mode berubah sebelum entry.";
         }
       }
 
-      const riskCheck = evaluatePreEntryRisk({
-        mode,
-        mint,
-        state: modeState,
-        risk: config.risk,
-        modePositions,
-        lastTradedAtIso,
-        availableSol,
-        nowMs: this.now(),
-      });
-
-      if (!riskCheck.allowed) {
+      if (riskReason) {
         return this.recordScanEvent({
           mint,
           symbol: pair.symbol,
@@ -1238,7 +1386,7 @@ export class DexBotEngine {
           source,
           stage: "SKIPPED_RISK",
           mode,
-          reasons: [riskCheck.reason ?? "Ditolak oleh guardrail risiko."],
+          reasons: [riskReason],
           metrics: pair,
           safety,
           llm: llmRes.verdict,
@@ -1254,10 +1402,9 @@ export class DexBotEngine {
 
       if (mode === "paper") {
         // Paper Mode: Full-Auto immediately opens virtual position at exact Jupiter Buy Quote outAmount
+        // No await since Stage 5 checked this balance: never clamp (a clamp would mint virtual SOL).
         const latestCfg = this.db.getConfig();
-        const nextPaperBalance = roundSol(
-          Math.max(0, latestCfg.paperBalanceSol - tradeSizeSol)
-        );
+        const nextPaperBalance = roundSol(latestCfg.paperBalanceSol - tradeSizeSol);
         this.db.saveConfig({
           ...latestCfg,
           paperBalanceSol: nextPaperBalance,
@@ -1334,7 +1481,23 @@ export class DexBotEngine {
       }
 
       // Live Mode: Semi-Auto default vs opt-in Full-Auto (reset to false on boot!)
-      if (config.liveAutoBuy === true) {
+      if (latest.liveAutoBuy === true) {
+        // Journal row (hidden: the queue lists PENDING only) so boot can catch a buy a crash left unrecorded.
+        const journal = this.db.createPendingApproval({
+          id: crypto.randomUUID(),
+          mint,
+          symbol: pair.symbol,
+          name: pair.name,
+          pairAddress: pair.pairAddress,
+          tradeSizeSol,
+          quote: jupiterRes.buyQuote,
+          metrics: pair,
+          safety,
+          llm: llmRes.verdict,
+          status: "APPROVING",
+          note: "Full-Auto",
+          expiresAt: this.nowIso(),
+        });
         const execRes = await this.executeLiveBuyInternal({
           mint,
           symbol: pair.symbol,
@@ -1343,7 +1506,19 @@ export class DexBotEngine {
           tradeSizeSol,
           quote: jupiterRes.buyQuote,
           entrySnapshot,
+          approvalId: journal.id,
+          abortReason: () =>
+            entryStale() || this.db.getConfig().liveAutoBuy !== true
+              ? "Scanner dihentikan / mode atau Full-Auto berubah sebelum entry."
+              : null,
         });
+        this.db.resolvePendingApproval(
+          journal.id,
+          execRes.ok ? "APPROVED" : "FAILED",
+          execRes.ok
+            ? `Full-Auto terkonfirmasi (tx: ${execRes.txSig ?? "-"})`
+            : (execRes.error ?? "Eksekusi Live Auto-Buy gagal.")
+        );
 
         if (!execRes.ok) {
           return this.recordScanEvent({
@@ -1376,10 +1551,15 @@ export class DexBotEngine {
         });
       }
 
-      // Live Semi-Auto: avoid duplicate active pending approval for the same mint
-      const activePending = this.db
-        .listPendingApprovals("PENDING")
-        .find((p) => p.mint === mint && Date.parse(p.expiresAt) > this.now());
+      // Live Semi-Auto: one approval per mint, counting one whose buy is still executing (APPROVING)
+      const activePending = [
+        ...this.db.listPendingApprovals("PENDING"),
+        ...this.db.listPendingApprovals("APPROVING"),
+      ].find(
+        (p) =>
+          p.mint === mint &&
+          (p.status === "APPROVING" || Date.parse(p.expiresAt) > this.now())
+      );
       if (activePending) {
         return null;
       }
@@ -1512,37 +1692,17 @@ export class DexBotEngine {
       return { ok: false, error: msg };
     }
 
-    // Re-check Live risk guardrails before fetching swap tx
-    this.refreshModeKillSwitch("live");
-    const liveState = this.db.getModeState("live", this.todayKey());
-    const livePositions = this.db.listPositions({ mode: "live" });
-    const lastTradedAtIso = this.db.getLastTradedAt("live", item.mint);
-    let availableSol = this.cachedWalletBalanceSol ?? 0;
-    try {
-      availableSol = await this.clients.getWalletSolBalance(
-        settings.heliusRpcUrl,
-        this.walletLoaded.publicKey
-      );
-      this.cachedWalletBalanceSol = availableSol;
-    } catch {
-      // keep cached balance
-    }
-
-    const riskCheck = evaluatePreEntryRisk({
-      mode: "live",
-      mint: item.mint,
-      state: liveState,
-      risk: config.risk,
-      modePositions: livePositions,
-      lastTradedAtIso,
-      availableSol,
-      nowMs: this.now(),
-    });
-    if (!riskCheck.allowed) {
-      const msg = riskCheck.reason ?? "Guardrail risiko Live menolak transaksi.";
-      this.db.resolvePendingApproval(item.id, "FAILED", msg);
+    // Re-check Live risk guardrails (at the approved size) before fetching a quote; the buy re-checks under its lock
+    const riskReason = await this.liveEntryRiskReason(
+      item.mint,
+      item.tradeSizeSol,
+      settings.heliusRpcUrl,
+      this.walletLoaded.publicKey
+    );
+    if (riskReason) {
+      this.db.resolvePendingApproval(item.id, "FAILED", riskReason);
       this.broadcastSnapshot();
-      return { ok: false, error: msg };
+      return { ok: false, error: riskReason };
     }
 
     // Fetch fresh Jupiter Buy Quote and check price drift (> maxApproveDriftPct, default 8%)
@@ -1593,6 +1753,7 @@ export class DexBotEngine {
         safety: item.safety,
         llm: item.llm,
       },
+      approvalId: item.id,
     });
 
     if (!execRes.ok) {
@@ -1628,6 +1789,53 @@ export class DexBotEngine {
     return execRes;
   }
 
+  /** Pre-entry guardrails of one mode on fresh DB state; null = entry allowed. */
+  private entryRiskReason(
+    mode: DexMode,
+    mint: string,
+    risk: DexRiskConfig,
+    availableSol: number
+  ): string | null {
+    this.refreshModeKillSwitch(mode);
+    const res = evaluatePreEntryRisk({
+      mode,
+      mint,
+      state: this.db.getModeState(mode, this.todayKey()),
+      risk,
+      modePositions: this.db.listPositions({ mode }),
+      lastTradedAtIso: this.db.getLastTradedAt(mode, mint),
+      availableSol,
+      nowMs: this.now(),
+    });
+    return res.allowed ? null : (res.reason ?? "Ditolak oleh guardrail risiko.");
+  }
+
+  /** Live guardrails at the size actually bought, on a fresh wallet balance (unreadable = refused, never the cache). */
+  private async liveEntryRiskReason(
+    mint: string,
+    tradeSizeSol: number,
+    rpcUrl: string,
+    walletPubkey: string
+  ): Promise<string | null> {
+    let availableSol: number;
+    try {
+      availableSol = await this.clients.getWalletSolBalance(rpcUrl, walletPubkey);
+      this.cachedWalletBalanceSol = availableSol;
+    } catch {
+      return "Saldo SOL Live tidak dapat diverifikasi (RPC getBalance gagal); beli dibatalkan.";
+    }
+    const { risk } = this.db.getConfig();
+    if (tradeSizeSol > risk.liveTradeSizeSol) {
+      return `Ukuran trade ${tradeSizeSol} SOL melebihi ukuran trade Live saat ini (${risk.liveTradeSizeSol} SOL); beli dibatalkan.`;
+    }
+    return this.entryRiskReason(
+      "live",
+      mint,
+      { ...risk, liveTradeSizeSol: tradeSizeSol },
+      availableSol
+    );
+  }
+
   private async executeLiveBuyInternal(params: {
     mint: string;
     symbol: string;
@@ -1636,8 +1844,11 @@ export class DexBotEngine {
     tradeSizeSol: number;
     quote: JupiterQuoteResponse;
     entrySnapshot: DexEntrySnapshot;
+    /** APPROVING row journaling this buy: it gets the signature before send. */
+    approvalId: string;
+    /** Caller's reason to drop the buy, re-checked once it holds the live-entry lock. */
+    abortReason?: () => string | null;
   }): Promise<DexActionResult> {
-    const config = this.db.getConfig();
     const settings = this.getSettings();
 
     if (
@@ -1658,7 +1869,29 @@ export class DexBotEngine {
     const walletPubkey = this.walletLoaded.publicKey;
     const keypair = this.walletLoaded.keypair;
 
+    // One live buy at a time, from risk re-check to position insert: concurrent entries cannot overrun slots or the reserve.
+    const previousEntry = this.liveEntryChain;
+    let releaseEntry!: () => void;
+    this.liveEntryChain = new Promise<void>((resolve) => {
+      releaseEntry = resolve;
+    });
+    await previousEntry;
+
     try {
+      const blockedReason = this.shutdownCalled
+        ? SHUTTING_DOWN_ERROR
+        : (params.abortReason?.() ??
+          (await this.liveEntryRiskReason(
+            params.mint,
+            params.tradeSizeSol,
+            settings.heliusRpcUrl,
+            walletPubkey
+          )));
+      if (blockedReason) {
+        return { ok: false, error: blockedReason };
+      }
+      const config = this.db.getConfig();
+
       const swapTx = await this.clients.fetchJupiterSwapTx(
         {
           quoteResponse: params.quote,
@@ -1685,6 +1918,13 @@ export class DexBotEngine {
         };
       }
 
+      // Journal before send: if this worker dies before the position insert, boot alerts on the fill.
+      this.db.resolvePendingApproval(
+        params.approvalId,
+        "APPROVING",
+        `${BUY_SENT_NOTE}${signed.signature}`
+      );
+
       let txSig = signed.signature;
       try {
         txSig = await this.clients.sendTransaction(
@@ -1705,25 +1945,23 @@ export class DexBotEngine {
         return {
           ok: false,
           error: confirmed.mayStillLand
-            ? `${confirmed.error} Cek tx di Solscan: jika terisi, token ada di burner wallet tetapi TIDAK dilacak bot.`
+            ? `${confirmed.error} Cek tx di Solscan: jika terisi, token ada di burner wallet TANPA SL/TP (tidak dilacak bot). Jual manual.`
             : confirmed.error ?? "Konfirmasi transaksi Live buy gagal.",
         };
       }
 
-      const confirmedTx = await this.clients.getTransaction(
+      // Confirmed: readConfirmedFill never throws, so this buy always reaches upsertPosition (quote fallbacks).
+      const parsed = await this.readConfirmedFill(
         settings.heliusRpcUrl,
-        txSig
+        txSig,
+        walletPubkey,
+        params.mint
       );
       let entrySol = params.tradeSizeSol;
       let entryFeesSol = 0;
       let filledTokensRaw = params.quote.outAmount;
 
-      if (confirmedTx) {
-        const parsed = this.clients.parseConfirmedSwapBalances(
-          confirmedTx,
-          walletPubkey,
-          params.mint
-        );
+      if (parsed) {
         if (parsed.netSolDeltaSol < 0) {
           entrySol = roundSol(-parsed.netSolDeltaSol);
         }
@@ -1783,6 +2021,16 @@ export class DexBotEngine {
         }
         if (rec[0]?.tokenProgramId) {
           tokenProgramId = rec[0].tokenProgramId;
+        }
+        // Fill unreadable: a wallet balance below the quote is the real (slipped) fill; it can only lower the size.
+        const onChainRaw = rec[0]?.onChainAmountRaw;
+        if (
+          !parsed &&
+          onChainRaw &&
+          BigInt(onChainRaw) > 0n &&
+          BigInt(onChainRaw) < BigInt(filledTokensRaw)
+        ) {
+          filledTokensRaw = onChainRaw;
         }
       } catch {
         // Non-fatal; ATA will be resolved again before exit
@@ -1853,6 +2101,8 @@ export class DexBotEngine {
         ok: false,
         error: err instanceof Error ? err.message : String(err),
       };
+    } finally {
+      releaseEntry();
     }
   }
 
@@ -1969,38 +2219,124 @@ export class DexBotEngine {
       const config = this.db.getConfig();
       const settings = this.getSettings();
 
-      // 2. Evaluate ONLY OPEN positions across BOTH Paper & Live modes
-      // Strictly skips parked UNSELLABLE / EXIT_FAILED / in-flight EXITING rows!
-      const openPositions = this.db.listPositions({ statuses: ["OPEN"] });
+      if (this.now() - this.solUsdRefreshedAtMs >= SOL_USD_REFRESH_MS) {
+        void this.refreshSolUsdPrice();
+      }
 
-      for (const pos of openPositions) {
+      // 2. Re-drive sells that a crash or a failed boot reconcile left unresolved (resume never sends a sell)
+      for (const stuck of this.db.listPositions({
+        statuses: ["EXITING", "EXIT_FAILED", "UNSELLABLE"],
+      })) {
+        if (this.inflightPositionExits.has(stuck.id)) {
+          continue;
+        }
+        if (stuck.pendingTxSig) {
+          if (stuck.mode === "live") {
+            void this.track(this.resumePendingExitTx(stuck.id));
+          }
+        } else if (stuck.status === "EXITING") {
+          // No signature left = its last attempt provably failed before the worker stopped: back under TP/SL.
+          this.db.upsertPosition({
+            ...stuck,
+            status: "OPEN",
+            updatedAt: this.nowIso(),
+          });
+          changed = true;
+        }
+      }
+
+      // 3. Evaluate OPEN positions across BOTH Paper & Live modes, plus a throttled sell-route probe of
+      // parked UNSELLABLE rows with no sell outstanding. EXIT_FAILED / in-flight EXITING rows are skipped!
+      const openPositions = this.db.listPositions({ statuses: ["OPEN"] });
+      const parkedRows = this.db.listPositions({ statuses: ["UNSELLABLE"] });
+      for (const id of this.noRouteTicks.keys()) {
+        if (!openPositions.some((p) => p.id === id)) this.noRouteTicks.delete(id);
+      }
+      for (const id of this.unsellableProbeAt.keys()) {
+        if (!parkedRows.some((p) => p.id === id)) this.unsellableProbeAt.delete(id);
+      }
+      const probeRows = parkedRows.filter((p) => {
+        const lastProbeMs = this.unsellableProbeAt.get(p.id);
+        if (lastProbeMs === undefined) this.unsellableProbeAt.set(p.id, this.now());
+        return (
+          !p.pendingTxSig &&
+          lastProbeMs !== undefined &&
+          this.now() - lastProbeMs >= NO_ROUTE_REPROBE_MS
+        );
+      });
+
+      for (const listed of [...openPositions, ...probeRows]) {
         if (this.shutdownCalled) {
           break;
         }
-        if (this.inflightPositionExits.has(pos.id)) {
+        if (this.inflightPositionExits.has(listed.id)) {
           continue;
         }
-        const remainingRaw = BigInt(pos.remainingTokenAmount || "0");
+        const remainingRaw = BigInt(listed.remainingTokenAmount || "0");
         if (remainingRaw <= 0n) {
           continue;
+        }
+        const probing = listed.status === "UNSELLABLE";
+        if (probing) {
+          this.unsellableProbeAt.set(listed.id, this.now());
         }
 
         let sellQuote: JupiterQuoteResponse | null = null;
         try {
           sellQuote = await this.clients.fetchJupiterQuote(
             {
-              inputMint: pos.mint,
+              inputMint: listed.mint,
               outputMint: SOL_MINT,
-              amount: pos.remainingTokenAmount,
+              amount: listed.remainingTokenAmount,
               slippageBps: config.exit.sellSlippageBps,
               apiKey: settings.jupiterApiKey,
             },
             this.fetchImpl
           );
-        } catch {
-          // Transient quote failure: fall back to DexScreener price ONLY for display, never auto-exit on stale display price
-          await this.refreshDisplayValueFromDexScreener(pos);
+        } catch (err) {
+          if (this.shutdownCalled) {
+            break;
+          }
+          // A parked row stays parked until a real sell quote returns (no display fallback).
+          if (probing) {
+            continue;
+          }
           changed = true;
+          if (isNoRouteError(err)) {
+            const prev = this.noRouteTicks.get(listed.id);
+            const streak = {
+              ticks: (prev?.ticks ?? 0) + 1,
+              sinceMs: prev?.sinceMs ?? this.now(),
+            };
+            this.noRouteTicks.set(listed.id, streak);
+            const fresh =
+              streak.ticks >= NO_ROUTE_PARK_TICKS &&
+              this.now() - streak.sinceMs >= NO_ROUTE_PARK_MIN_MS
+                ? this.freshOpenPosition(listed)
+                : null;
+            if (fresh) {
+              this.parkUnsellable(
+                fresh,
+                err instanceof Error ? err.message : String(err)
+              );
+              continue;
+            }
+          }
+          // Transient quote failure: fall back to DexScreener price ONLY for display, never auto-exit on stale display price
+          await this.refreshDisplayValueFromDexScreener(listed);
+          continue;
+        }
+        // Shutdown began during the quote: the drain never waits for an exit started now.
+        if (this.shutdownCalled) {
+          break;
+        }
+        this.noRouteTicks.delete(listed.id);
+
+        // The quote await may have raced a manual exit: act on the row as it is now, never resurrect it.
+        const pos = probing
+          ? this.reopenParkedPosition(listed)
+          : this.freshOpenPosition(listed);
+        if (!pos) {
           continue;
         }
 
@@ -2039,15 +2375,18 @@ export class DexBotEngine {
               fullPositionSellQuote: sellQuote,
             });
           } else {
-            await this.executeLiveExit({
-              position: updatedPos,
-              sellAmountRaw: evalRes.sellAmountRaw,
-              isPartial: true,
-              reason: evalRes.reason ?? "Partial TP1",
-              nextStopLossPct: evalRes.nextStopLossPct,
-              nextTrailingActive: evalRes.nextTrailingActive,
-              isEmergency: false,
-            });
+            // Detached: a live sell can take minutes to confirm; its row stays locked in inflightPositionExits.
+            void this.track(
+              this.executeLiveExit({
+                position: updatedPos,
+                sellAmountRaw: evalRes.sellAmountRaw,
+                isPartial: true,
+                reason: evalRes.reason ?? "Partial TP1",
+                nextStopLossPct: evalRes.nextStopLossPct,
+                nextTrailingActive: evalRes.nextTrailingActive,
+                isEmergency: false,
+              })
+            );
           }
         } else if (evalRes.action === "SELL_ALL") {
           if (pos.mode === "paper") {
@@ -2061,20 +2400,22 @@ export class DexBotEngine {
               fullPositionSellQuote: sellQuote,
             });
           } else {
-            await this.executeLiveExit({
-              position: updatedPos,
-              sellAmountRaw: updatedPos.remainingTokenAmount,
-              isPartial: false,
-              reason: evalRes.reason ?? "Exit",
-              nextStopLossPct: evalRes.nextStopLossPct,
-              nextTrailingActive: evalRes.nextTrailingActive,
-              isEmergency: false,
-            });
+            void this.track(
+              this.executeLiveExit({
+                position: updatedPos,
+                sellAmountRaw: updatedPos.remainingTokenAmount,
+                isPartial: false,
+                reason: evalRes.reason ?? "Exit",
+                nextStopLossPct: evalRes.nextStopLossPct,
+                nextTrailingActive: evalRes.nextTrailingActive,
+                isEmergency: false,
+              })
+            );
           }
         }
       }
 
-      // 3. Evaluate Daily Kill-Switch independently per mode
+      // 4. Evaluate Daily Kill-Switch independently per mode
       const paperTripped = this.refreshModeKillSwitch("paper");
       const liveTripped = this.refreshModeKillSwitch("live");
       if (paperTripped || liveTripped) {
@@ -2088,6 +2429,16 @@ export class DexBotEngine {
           timestamp: this.nowIso(),
         });
         this.broadcastSnapshot();
+      }
+
+      // 5. Keep scan_events bounded on a 24/7 worker (20,000 rows / 14 days), at most hourly
+      if (this.now() - this.scanEventsPrunedAtMs >= SCAN_EVENT_PRUNE_INTERVAL_MS) {
+        this.scanEventsPrunedAtMs = this.now();
+        try {
+          this.db.pruneScanEvents(20_000, 14);
+        } catch {
+          // Retention only: retried next hour
+        }
       }
     } finally {
       this.monitorInFlight = false;
@@ -2103,28 +2454,25 @@ export class DexBotEngine {
         this.fetchImpl
       );
       const pair = pairs.get(pos.mint);
-      if (!pair) return;
-      const solPrice = this.cachedSolUsdPrice;
-      const priceSol =
-        typeof pair.priceNative === "number" &&
-        Number.isFinite(pair.priceNative) &&
-        pair.priceNative > 0
-          ? pair.priceNative
-          : solPrice && solPrice > 0 && pair.priceUsd > 0
-            ? pair.priceUsd / solPrice
-            : null;
-      if (!priceSol) return;
+      // currentValueSol feeds the kill switch: only a SOL-quoted priceNative is SOL per token (never USDC or USD).
+      if (pair?.quoteTokenAddress !== SOL_MINT) return;
+      const priceSol = pair.priceNative;
+      if (typeof priceSol !== "number" || !Number.isFinite(priceSol) || priceSol <= 0) {
+        return;
+      }
+      const fresh = this.freshOpenPosition(pos);
+      if (!fresh) return;
       const tokenUnits =
-        Number(BigInt(pos.remainingTokenAmount)) / 10 ** pos.decimals;
+        Number(BigInt(fresh.remainingTokenAmount)) / 10 ** fresh.decimals;
       if (!Number.isFinite(tokenUnits) || tokenUnits < 0) return;
       const estValueSol = roundSol(tokenUnits * priceSol);
-      const remainingEntry = computeRemainingEntrySol(pos);
+      const remainingEntry = computeRemainingEntrySol(fresh);
       const pnlPct =
         remainingEntry > 0
           ? roundPct(((estValueSol - remainingEntry) / remainingEntry) * 100)
           : 0;
       this.db.upsertPosition({
-        ...pos,
+        ...fresh,
         currentValueSol: estValueSol,
         unrealizedPnlPct: pnlPct,
         updatedAt: this.nowIso(),
@@ -2132,6 +2480,80 @@ export class DexBotEngine {
     } catch {
       // Non-fatal display refresh
     }
+  }
+
+  /** The row as it is after an await, or null once it was closed, parked, resized or taken by an exit meanwhile. */
+  private freshOpenPosition(seen: DexPosition): DexPosition | null {
+    const fresh = this.db.getPosition(seen.id);
+    return fresh &&
+      fresh.status === "OPEN" &&
+      fresh.remainingTokenAmount === seen.remainingTokenAmount &&
+      !this.inflightPositionExits.has(seen.id)
+      ? fresh
+      : null;
+  }
+
+  /** A probed UNSELLABLE row got a sell quote: OPEN again under TP/SL, unless it changed or a sell may be outstanding. */
+  private reopenParkedPosition(seen: DexPosition): DexPosition | null {
+    const fresh = this.db.getPosition(seen.id);
+    if (
+      fresh?.status !== "UNSELLABLE" ||
+      fresh.remainingTokenAmount !== seen.remainingTokenAmount ||
+      fresh.pendingTxSig ||
+      this.inflightPositionExits.has(seen.id)
+    ) {
+      return null;
+    }
+    const reopened: DexPosition = {
+      ...fresh,
+      status: "OPEN",
+      lastExitError: null,
+      exitRetryCount: 0,
+      updatedAt: this.nowIso(),
+    };
+    this.db.upsertPosition(reopened);
+    this.unsellableProbeAt.delete(seen.id);
+    this.emitSse({
+      type: "alert",
+      payload: {
+        level: "warning",
+        title: `Rute jual kembali: ${fresh.symbol}`,
+        message: `Jupiter kembali memberi quote jual untuk ${fresh.symbol}: posisi ${fresh.mode === "live" ? "Live" : "Paper"} dibuka lagi (OPEN) dan monitoring TP/SL aktif kembali.`,
+      },
+      timestamp: this.nowIso(),
+    });
+    return reopened;
+  }
+
+  /** No route to sell (rug): park UNSELLABLE so auto-quoting stops and -100% counts in its kill switch, then alert. */
+  private parkUnsellable(pos: DexPosition, error: string): void {
+    this.noRouteTicks.delete(pos.id);
+    this.db.upsertPosition({
+      ...pos,
+      status: "UNSELLABLE",
+      lastExitError: error,
+      updatedAt: this.nowIso(),
+    });
+    this.refreshModeKillSwitch(pos.mode);
+    const title = `Posisi ${pos.mode === "live" ? "Live" : "Paper"} UNSELLABLE: ${pos.symbol}`;
+    this.emitSse({
+      type: "alert",
+      payload: {
+        level: "error",
+        title,
+        message: `Tidak ada rute jual Jupiter untuk ${pos.symbol} (${error}). ${UNSELLABLE_RECHECK_NOTE}`,
+      },
+      timestamp: this.nowIso(),
+    });
+    this.notifyAsync({
+      kind: "UNSELLABLE",
+      title,
+      lines: [
+        `Mint: ${pos.mint}`,
+        `Error terakhir: ${error}`,
+        "Posisi diparkir (-100% dihitung ke Kill-Switch & masih memakai 1 slot sampai Retry Sell / Write-Off).",
+      ],
+    });
   }
 
   private async executePaperExit(params: {
@@ -2178,12 +2600,23 @@ export class DexBotEngine {
             this.fetchImpl
           );
           exitLamports = BigInt(sliceQuote.outAmount);
-        } catch {
+        } catch (err) {
           if (params.fullPositionSellQuote && remainingBefore > 0n) {
             exitLamports =
               (BigInt(params.fullPositionSellQuote.outAmount) * actualSellBig) /
               remainingBefore;
           } else {
+            const fresh = isNoRouteError(err) ? this.db.getPosition(pos.id) : null;
+            if (fresh) {
+              // A rugged Paper token never gets a route: park it so Tandai Rug (and a wallet reset) stay possible.
+              this.parkUnsellable(fresh, err instanceof Error ? err.message : String(err));
+              this.broadcastSnapshot();
+              return {
+                ok: false,
+                error:
+                  "Tidak ada rute jual Jupiter: posisi Paper diparkir UNSELLABLE — gunakan Coba Jual Lagi atau Tandai Rug (-100%).",
+              };
+            }
             return {
               ok: false,
               error: "Gagal mendapatkan quote jual Jupiter untuk Paper exit.",
@@ -2248,7 +2681,7 @@ export class DexBotEngine {
 
       if (isFullClose) {
         this.db.deletePosition(pos.id);
-        this.recordClosedOutcomeStreak("paper", realizedPnlSol);
+        this.recordClosedOutcomeStreak("paper", pos.id);
       } else {
         const remainingValueSol =
           params.fullPositionSellQuote && remainingBefore > 0n
@@ -2326,18 +2759,40 @@ export class DexBotEngine {
         !this.walletLoaded.keypair ||
         !this.walletLoaded.publicKey
       ) {
-        return {
-          ok: false,
-          error:
-            "Burner wallet SOLANA_BOT_PRIVATE_KEY belum dikonfigurasi di .env.local.",
-        };
+        return this.reportLiveExitBlocked(
+          pos,
+          "Burner wallet SOLANA_BOT_PRIVATE_KEY belum dikonfigurasi di .env.local."
+        );
       }
       if (!settings.heliusRpcUrl) {
-        return { ok: false, error: "Helius RPC URL belum dikonfigurasi." };
+        return this.reportLiveExitBlocked(
+          pos,
+          "Helius RPC URL belum dikonfigurasi."
+        );
       }
 
       const walletPubkey = this.walletLoaded.publicKey;
       const keypair = this.walletLoaded.keypair;
+
+      // 0. Settle an earlier sell first: quoting a new one while it may still land could sell twice.
+      if (pos.pendingTxSig || pos.status === "EXITING") {
+        const pendingSig = pos.pendingTxSig ?? "";
+        const outcome = await this.settlePendingExitTx(
+          pos,
+          settings.heliusRpcUrl,
+          walletPubkey
+        );
+        if (outcome === "landed") {
+          return { ok: true, positionId: pos.id, txSig: pendingSig };
+        }
+        if (outcome === "unknown") {
+          return {
+            ok: false,
+            error: `Transaksi jual sebelumnya (${pendingSig.slice(0, 12)}...) masih menunggu konfirmasi on-chain; jual baru tidak dikirim agar tidak menjual dua kali. Coba lagi dalam ~2 menit.`,
+          };
+        }
+        pos = this.db.getPosition(pos.id) ?? pos;
+      }
 
       // 1. Pre-exit on-chain ATA reconciliation (prevent duplicate/phantom sells)
       let sellBig = BigInt(params.sellAmountRaw);
@@ -2349,12 +2804,16 @@ export class DexBotEngine {
           fetchImpl: this.fetchImpl,
         });
         const rec = recList[0];
-        if (rec?.action === "MARK_EXTERNALLY_CLOSED") {
+        if (
+          rec?.action === "MARK_EXTERNALLY_CLOSED" &&
+          !this.isWithinExternalCloseGrace(pos)
+        ) {
           await this.reconcileLivePositionsInternal(
             [pos],
             settings.heliusRpcUrl,
             walletPubkey
           );
+          this.refreshModeKillSwitch("live");
           this.broadcastSnapshot();
           return { ok: true, positionId: pos.id };
         }
@@ -2396,6 +2855,7 @@ export class DexBotEngine {
       let lastError = "Exit Live gagal.";
       let sawNoRoute = false;
       let uncertainTxSig: string | null = null;
+      let landed: { txSig: string; quoteOutAmount: string } | null = null;
 
       for (let attempt = 1; attempt <= MAX_EXIT_RETRIES; attempt += 1) {
         const slippageBps =
@@ -2475,153 +2935,8 @@ export class DexBotEngine {
             );
           }
 
-          const confirmedTx = await this.clients.getTransaction(
-            settings.heliusRpcUrl,
-            txSig
-          );
-
-          let netSolDeltaSol = roundSol(
-            Number(BigInt(freshSellQuote.outAmount)) / LAMPORTS_PER_SOL
-          );
-          let feeSol = 0;
-          let postTokenAmountRaw = isFullClose
-            ? "0"
-            : (remainingBefore - actualSellBig).toString();
-
-          if (confirmedTx) {
-            const parsed = this.clients.parseConfirmedSwapBalances(
-              confirmedTx,
-              walletPubkey,
-              pos.mint
-            );
-            netSolDeltaSol = roundSol(parsed.netSolDeltaSol);
-            feeSol = roundSol(parsed.feeSol);
-            postTokenAmountRaw = parsed.postTokenAmountRaw;
-          }
-
-          const grossExitSol = roundSol(Math.max(0, netSolDeltaSol + feeSol));
-          const closedAt = this.nowIso();
-          const holdMinutes = Math.max(
-            0,
-            (Date.parse(closedAt) - Date.parse(pos.openedAt)) / 60_000
-          );
-
-          const isFullySoldOnChain =
-            isFullClose && BigInt(postTokenAmountRaw || "0") === 0n;
-
-          // 3. After confirmed 100% sell, auto-close empty ATA to reclaim ~0.00204 SOL rent
-          let rentRecoveredSol = 0;
-          let ataClosed = false;
-          if (isFullySoldOnChain) {
-            const closeRes = await this.tryAutoCloseEmptyAta(
-              pos,
-              settings.heliusRpcUrl,
-              walletPubkey
-            );
-            rentRecoveredSol = closeRes.rentRecoveredSol;
-            ataClosed = closeRes.ataClosed;
-          }
-
-          const exitSol = roundSol(netSolDeltaSol + rentRecoveredSol);
-          const sliceEntrySol = computeRemainingEntrySol({
-            entrySol: pos.entrySol,
-            initialTokenAmount: pos.initialTokenAmount,
-            remainingTokenAmount: actualSellBig.toString(),
-          });
-          const realizedPnlSol = roundSol(exitSol - sliceEntrySol);
-          const realizedPnlPct =
-            sliceEntrySol > 0
-              ? roundPct((realizedPnlSol / sliceEntrySol) * 100)
-              : 0;
-
-          const closedTrade: DexClosedTrade = {
-            id: crypto.randomUUID(),
-            positionId: pos.id,
-            mode: "live",
-            mint: pos.mint,
-            symbol: pos.symbol,
-            name: pos.name,
-            isPartialSlice: !isFullClose,
-            soldTokenAmount: actualSellBig.toString(),
-            entrySol: sliceEntrySol,
-            grossExitSol,
-            feesSol: feeSol,
-            rentRecoveredSol,
-            exitSol,
-            realizedPnlSol,
-            realizedPnlPct,
-            maePct: pos.lowestPnlPct,
-            mfePct: pos.peakPnlPct,
-            holdMinutes: roundPct(holdMinutes),
-            exitReason: params.reason,
-            entryTxSig: pos.entryTxSig,
-            exitTxSig: txSig,
-            ataClosed,
-            entrySnapshot: pos.entrySnapshot,
-            openedAt: pos.openedAt,
-            closedAt,
-          };
-
-          this.db.insertClosedTrade(closedTrade);
-
-          if (isFullClose) {
-            this.db.deletePosition(pos.id);
-            this.recordClosedOutcomeStreak("live", realizedPnlSol);
-          } else {
-            const remainingAfter =
-              BigInt(postTokenAmountRaw) > 0n
-                ? postTokenAmountRaw
-                : (remainingBefore - actualSellBig).toString();
-            this.db.upsertPosition({
-              ...pos,
-              status: "OPEN",
-              pendingTxSig: null,
-              exitRetryCount: 0,
-              lastExitError: null,
-              remainingTokenAmount: remainingAfter,
-              stopLossPct: params.nextStopLossPct,
-              tp1Hit: true,
-              trailingActive: params.nextTrailingActive,
-              updatedAt: closedAt,
-            });
-          }
-
-          try {
-            this.cachedWalletBalanceSol =
-              await this.clients.getWalletSolBalance(
-                settings.heliusRpcUrl,
-                walletPubkey
-              );
-          } catch {
-            // Non-fatal
-          }
-
-          this.refreshModeKillSwitch("live");
-          this.emitSse({
-            type: "trade_closed",
-            payload: closedTrade,
-            timestamp: closedAt,
-          });
-          this.emitSse({
-            type: "positions_update",
-            payload: this.db.listPositions(),
-            timestamp: closedAt,
-          });
-          this.broadcastSnapshot();
-          this.notifyAsync({
-            kind: "ORDER_EXECUTED",
-            title: `Live ${isFullClose ? "Exit" : "Partial TP1"} ${pos.symbol}`,
-            lines: [
-              `Alasan: ${params.reason}`,
-              `Net PnL: ${realizedPnlSol >= 0 ? "+" : ""}${realizedPnlSol.toFixed(4)} SOL (${realizedPnlPct.toFixed(2)}%)`,
-              ...(ataClosed
-                ? [`ATA ditutup · Rent kembali +${rentRecoveredSol.toFixed(5)} SOL`]
-                : []),
-              `Tx: ${txSig}`,
-            ],
-          });
-
-          return { ok: true, positionId: pos.id, txSig };
+          landed = { txSig, quoteOutAmount: freshSellQuote.outAmount };
+          break;
         } catch (err) {
           lastError = err instanceof Error ? err.message : String(err);
           if (isNoRouteError(err)) {
@@ -2643,6 +2958,34 @@ export class DexBotEngine {
         }
       }
 
+      if (landed) {
+        // Booked outside the retry catch: a confirmed signature must never lead to a second sell.
+        const fill = await this.readConfirmedFill(
+          settings.heliusRpcUrl,
+          landed.txSig,
+          walletPubkey,
+          pos.mint
+        );
+        return await this.bookConfirmedLiveExit({
+          pos,
+          txSig: landed.txSig,
+          soldRaw: actualSellBig,
+          isFullClose,
+          netSolDeltaSol:
+            fill?.netSolDeltaSol ??
+            Number(BigInt(landed.quoteOutAmount)) / LAMPORTS_PER_SOL,
+          feeSol: fill?.feeSol ?? 0,
+          postTokenAmountRaw:
+            fill?.postTokenAmountRaw ??
+            (isFullClose ? "0" : (remainingBefore - actualSellBig).toString()),
+          reason: params.reason,
+          nextStopLossPct: params.nextStopLossPct,
+          nextTrailingActive: params.nextTrailingActive,
+          rpcUrl: settings.heliusRpcUrl,
+          walletPubkey,
+        });
+      }
+
       // 3 retries exhausted -> park into UNSELLABLE (no-route/zero-liq) or EXIT_FAILED
       const parkedStatus = sawNoRoute ? "UNSELLABLE" : "EXIT_FAILED";
       const parkedPos: DexPosition = {
@@ -2658,7 +3001,11 @@ export class DexBotEngine {
       // Immediately reflect -100% unrealized loss in Live Kill-Switch!
       this.refreshModeKillSwitch("live");
 
-      const alertMsg = `Exit Live ${pos.symbol} gagal 3x (${parkedStatus}): ${lastError}. Monitoring otomatis dihentikan untuk posisi ini — gunakan Coba Jual Lagi atau Tandai Rug (-100%).`;
+      const alertMsg = `Exit Live ${pos.symbol} gagal 3x (${parkedStatus}): ${lastError}. ${
+        sawNoRoute
+          ? UNSELLABLE_RECHECK_NOTE
+          : "Monitoring otomatis dihentikan untuk posisi ini — gunakan Coba Jual Lagi atau Tandai Rug (-100%)."
+      }`;
       this.emitSse({
         type: "alert",
         payload: {
@@ -2688,6 +3035,188 @@ export class DexBotEngine {
     } finally {
       this.inflightPositionExits.delete(pos.id);
     }
+  }
+
+  /** Journals a confirmed live sell: full = delete the row (+ ATA rent), partial = reopen it with TP1 state. */
+  private async bookConfirmedLiveExit(p: {
+    pos: DexPosition;
+    txSig: string;
+    soldRaw: bigint;
+    isFullClose: boolean;
+    netSolDeltaSol: number;
+    feeSol: number;
+    postTokenAmountRaw: string;
+    reason: string;
+    nextStopLossPct: number;
+    nextTrailingActive: boolean;
+    rpcUrl: string;
+    walletPubkey: string;
+  }): Promise<DexActionResult> {
+    const { pos, txSig, soldRaw, isFullClose, postTokenAmountRaw } = p;
+    const remainingBefore = BigInt(pos.remainingTokenAmount);
+    const netSolDeltaSol = roundSol(p.netSolDeltaSol);
+    const feeSol = roundSol(p.feeSol);
+    const grossExitSol = roundSol(Math.max(0, netSolDeltaSol + feeSol));
+    const closedAt = this.nowIso();
+    const holdMinutes = Math.max(
+      0,
+      (Date.parse(closedAt) - Date.parse(pos.openedAt)) / 60_000
+    );
+
+    const isFullySoldOnChain =
+      isFullClose && BigInt(postTokenAmountRaw || "0") === 0n;
+
+    // After confirmed 100% sell, auto-close empty ATA to reclaim ~0.00204 SOL rent
+    let rentRecoveredSol = 0;
+    let ataClosed = false;
+    if (isFullySoldOnChain) {
+      const closeRes = await this.tryAutoCloseEmptyAta(
+        pos,
+        p.rpcUrl,
+        p.walletPubkey
+      );
+      rentRecoveredSol = closeRes.rentRecoveredSol;
+      ataClosed = closeRes.ataClosed;
+    }
+
+    const exitSol = roundSol(netSolDeltaSol + rentRecoveredSol);
+    const sliceEntrySol = computeRemainingEntrySol({
+      entrySol: pos.entrySol,
+      initialTokenAmount: pos.initialTokenAmount,
+      remainingTokenAmount: soldRaw.toString(),
+    });
+    const realizedPnlSol = roundSol(exitSol - sliceEntrySol);
+    const realizedPnlPct =
+      sliceEntrySol > 0 ? roundPct((realizedPnlSol / sliceEntrySol) * 100) : 0;
+
+    const closedTrade: DexClosedTrade = {
+      id: crypto.randomUUID(),
+      positionId: pos.id,
+      mode: "live",
+      mint: pos.mint,
+      symbol: pos.symbol,
+      name: pos.name,
+      isPartialSlice: !isFullClose,
+      soldTokenAmount: soldRaw.toString(),
+      entrySol: sliceEntrySol,
+      grossExitSol,
+      feesSol: feeSol,
+      rentRecoveredSol,
+      exitSol,
+      realizedPnlSol,
+      realizedPnlPct,
+      maePct: pos.lowestPnlPct,
+      mfePct: pos.peakPnlPct,
+      holdMinutes: roundPct(holdMinutes),
+      exitReason: p.reason,
+      entryTxSig: pos.entryTxSig,
+      exitTxSig: txSig,
+      ataClosed,
+      entrySnapshot: pos.entrySnapshot,
+      openedAt: pos.openedAt,
+      closedAt,
+    };
+
+    this.db.insertClosedTrade(closedTrade);
+
+    if (isFullClose) {
+      this.db.deletePosition(pos.id);
+      this.recordClosedOutcomeStreak("live", pos.id);
+    } else {
+      const remainingAfter =
+        BigInt(postTokenAmountRaw) > 0n
+          ? postTokenAmountRaw
+          : (remainingBefore - soldRaw).toString();
+      this.db.upsertPosition({
+        ...pos,
+        status: "OPEN",
+        pendingTxSig: null,
+        exitRetryCount: 0,
+        lastExitError: null,
+        remainingTokenAmount: remainingAfter,
+        stopLossPct: p.nextStopLossPct,
+        tp1Hit: true,
+        trailingActive: p.nextTrailingActive,
+        updatedAt: closedAt,
+      });
+    }
+
+    try {
+      this.cachedWalletBalanceSol = await this.clients.getWalletSolBalance(
+        p.rpcUrl,
+        p.walletPubkey
+      );
+    } catch {
+      // Non-fatal
+    }
+
+    this.refreshModeKillSwitch("live");
+    this.emitSse({
+      type: "trade_closed",
+      payload: closedTrade,
+      timestamp: closedAt,
+    });
+    this.emitSse({
+      type: "positions_update",
+      payload: this.db.listPositions(),
+      timestamp: closedAt,
+    });
+    this.broadcastSnapshot();
+    this.notifyAsync({
+      kind: "ORDER_EXECUTED",
+      title: `Live ${isFullClose ? "Exit" : "Partial TP1"} ${pos.symbol}`,
+      lines: [
+        `Alasan: ${p.reason}`,
+        `Net PnL: ${realizedPnlSol >= 0 ? "+" : ""}${realizedPnlSol.toFixed(4)} SOL (${realizedPnlPct.toFixed(2)}%)`,
+        ...(ataClosed
+          ? [`ATA ditutup · Rent kembali +${rentRecoveredSol.toFixed(5)} SOL`]
+          : []),
+        `Tx: ${txSig}`,
+      ],
+    });
+
+    return { ok: true, positionId: pos.id, txSig };
+  }
+
+  /** Config gap blocks a live exit: keep the row sellable, record the error, alert at most every 5 min per position. */
+  private reportLiveExitBlocked(pos: DexPosition, error: string): DexActionResult {
+    if (pos.lastExitError !== error) {
+      // updatedAt is kept on purpose: it dates any pendingTxSig on the row.
+      this.db.upsertPosition({ ...pos, lastExitError: error });
+    }
+    const nowMs = this.now();
+    const lastAlertMs = this.exitBlockedAlertAt.get(pos.id);
+    if (
+      lastAlertMs === undefined ||
+      nowMs - lastAlertMs >= EXIT_BLOCKED_ALERT_INTERVAL_MS
+    ) {
+      this.exitBlockedAlertAt.set(pos.id, nowMs);
+      const title = `Exit Live ${pos.symbol} tertahan`;
+      this.emitSse({
+        type: "alert",
+        payload: {
+          level: "error",
+          title,
+          message: `${error} TP/SL posisi ini tidak bisa dieksekusi sampai konfigurasi diperbaiki; posisi tetap OPEN.`,
+        },
+        timestamp: this.nowIso(),
+      });
+      this.notifyAsync({
+        kind: "UNSELLABLE",
+        title,
+        lines: [
+          `Mint: ${pos.mint}`,
+          `Error: ${error}`,
+          "Posisi tetap OPEN; perbaiki konfigurasi agar exit bisa berjalan.",
+        ],
+      });
+    }
+    return { ok: false, error };
+  }
+
+  private isWithinExternalCloseGrace(pos: DexPosition): boolean {
+    // NaN openedAt stays inside the grace (fail-safe: never write off on a bad timestamp).
+    return !(this.now() - Date.parse(pos.openedAt) >= EXTERNAL_CLOSE_GRACE_MS);
   }
 
   private async tryAutoCloseEmptyAta(
@@ -2774,9 +3303,11 @@ export class DexBotEngine {
     }
   }
 
-  private recordClosedOutcomeStreak(mode: DexMode, realizedPnlSol: number): void {
+  /** Call after journaling a position's final slice: its outcome is the net of all slices (TP1 + runner). */
+  private recordClosedOutcomeStreak(mode: DexMode, positionId: string): void {
     const state = this.db.getModeState(mode, this.todayKey());
-    const nextLosses = realizedPnlSol < 0 ? state.consecutiveLosses + 1 : 0;
+    const netPnlSol = roundSol(this.db.sumRealizedPnlSolForPosition(positionId));
+    const nextLosses = netPnlSol < 0 ? state.consecutiveLosses + 1 : 0;
     this.db.saveModeState({
       ...state,
       consecutiveLosses: nextLosses,
@@ -2788,7 +3319,7 @@ export class DexBotEngine {
     const config = this.db.getConfig();
     const dayKey = this.todayKey();
     const state = this.db.getModeState(mode, dayKey);
-    const closedTrades = this.db.listClosedTrades({ mode });
+    const closedTrades = listTodayClosedTrades(this.db, this.now(), mode);
     const positions = this.db.listPositions({ mode });
 
     const pnl = computeModeDailyPnlSol({
@@ -2900,11 +3431,11 @@ export class DexBotEngine {
         error: `Coba Jual Lagi hanya untuk posisi EXIT_FAILED/UNSELLABLE (status saat ini: ${pos.status}).`,
       };
     }
+    // updatedAt is kept: it dates a pendingTxSig that settlePendingExitTx must still be able to age out.
     const resetPos: DexPosition = {
       ...pos,
       exitRetryCount: 0,
       lastExitError: null,
-      updatedAt: this.nowIso(),
     };
     this.db.upsertPosition(resetPos);
 
@@ -2945,6 +3476,14 @@ export class DexBotEngine {
         error: `Tandai Rug hanya untuk posisi EXIT_FAILED/UNSELLABLE (status saat ini: ${pos.status}). Gunakan Panic Sell untuk posisi aktif.`,
       };
     }
+    // A -100% write-off would hide the proceeds of a sell that may still land.
+    if (pos.mode === "live" && pos.pendingTxSig) {
+      return {
+        ok: false,
+        error:
+          "Transaksi jual sebelumnya belum terselesaikan; bot menyelesaikannya otomatis. Coba lagi dalam ~2-3 menit.",
+      };
+    }
 
     const remainingEntrySol = computeRemainingEntrySol(pos);
     const closedAt = this.nowIso();
@@ -2983,7 +3522,7 @@ export class DexBotEngine {
 
     this.db.insertClosedTrade(closedTrade);
     this.db.deletePosition(pos.id);
-    this.recordClosedOutcomeStreak(pos.mode, closedTrade.realizedPnlSol);
+    this.recordClosedOutcomeStreak(pos.mode, pos.id);
     this.refreshModeKillSwitch(pos.mode);
 
     this.emitSse({
@@ -3134,8 +3673,13 @@ export class DexBotEngine {
       return { ok: false, error: 'Mode tidak valid. Pilih "paper" atau "live".' };
     }
     const cfg = this.db.getConfig();
-    // Switching mode NEVER suspends PositionMonitor protection on open positions
-    this.db.saveConfig({ ...cfg, mode });
+    // Switching mode NEVER suspends PositionMonitor protection on open positions.
+    // Any real switch disarms Full-Auto: it can only be armed after entering LIVE.
+    this.db.saveConfig({
+      ...cfg,
+      mode,
+      liveAutoBuy: mode === cfg.mode ? cfg.liveAutoBuy : false,
+    });
     this.broadcastSnapshot();
     return { ok: true };
   }

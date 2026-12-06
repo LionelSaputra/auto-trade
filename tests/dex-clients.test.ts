@@ -216,6 +216,7 @@ describe("DEX External API Clients", () => {
               dexId: "pumpswap",
               pairAddress: "HighLiqPair",
               baseToken: { address: mint, symbol: "ONE", name: "Token One" },
+              quoteToken: { address: SOL_MINT, symbol: "SOL", name: "Wrapped SOL" },
               priceUsd: "0.0125",
               priceNative: "0.00008",
               liquidity: { usd: 120_000 },
@@ -269,6 +270,8 @@ describe("DEX External API Clients", () => {
     assert.equal(best.sells5m, 18);
     assert.equal(best.marketCapUsd, 820_000);
     assert.equal(best.hasSocials, true);
+    assert.equal(best.quoteTokenAddress, SOL_MINT);
+    assert.equal(result.get("SolMint02")?.quoteTokenAddress, undefined);
   });
 
   it("fetchHeliusMintAndHolders parses standard SPL mint and excludes pairAddress & AMM LP vaults from top10ExLpPct", async () => {
@@ -712,6 +715,20 @@ describe("DEX External API Clients", () => {
         ),
       /outAmount/i
     );
+
+    // Zero is a no-route signal; a missing outAmount is a malformed response, so it must never read as "nol".
+    const quoteError = (body: Record<string, unknown>) =>
+      fetchJupiterQuote(
+        { inputMint: SOL_MINT, outputMint: "TargetMint111", amount: "50000000", slippageBps: 200 },
+        async () => jsonResponse({ inAmount: "50000000", priceImpactPct: "0.01", ...body })
+      ).then(
+        () => "",
+        (err: unknown) => (err instanceof Error ? err.message : String(err))
+      );
+    assert.match(await quoteError({ outAmount: "0" }), /outAmount nol/);
+    const missing = await quoteError({});
+    assert.match(missing, /outAmount tidak valid/);
+    assert.doesNotMatch(missing, /nol/);
 
     await assert.rejects(
       () =>

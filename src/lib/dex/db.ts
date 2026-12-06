@@ -1285,18 +1285,28 @@ export class DexDatabase {
   listClosedTrades(filter?: {
     mode?: DexMode;
     limit?: number;
+    /** Only trades with closed_at >= this ISO timestamp (index range scan). */
+    sinceIso?: string;
   }): DexClosedTrade[] {
     const db = this.getReadableDb();
     if (!db) {
       return [];
     }
 
+    const clauses: string[] = [];
     const params: SQLInputValue[] = [];
     let sql = "SELECT * FROM closed_trades";
 
     if (filter?.mode) {
-      sql += " WHERE mode = ?";
+      clauses.push("mode = ?");
       params.push(filter.mode);
+    }
+    if (filter?.sinceIso) {
+      clauses.push("closed_at >= ?");
+      params.push(normalizeIsoTimestamp(filter.sinceIso));
+    }
+    if (clauses.length > 0) {
+      sql += ` WHERE ${clauses.join(" AND ")}`;
     }
 
     sql += " ORDER BY closed_at DESC, rowid DESC";
@@ -1312,6 +1322,20 @@ export class DexDatabase {
 
     const rows = db.prepare(sql).all(...params);
     return rows.map((row) => this.hydrateClosedTrade(row));
+  }
+
+  /** Net realized PnL over every journaled slice of one position (TP1 slice + final exit). */
+  sumRealizedPnlSolForPosition(positionId: string): number {
+    const db = this.getReadableDb();
+    if (!db) {
+      return 0;
+    }
+    const row = db
+      .prepare(
+        "SELECT COALESCE(SUM(realized_pnl_sol), 0) AS total FROM closed_trades WHERE position_id = ?"
+      )
+      .get(positionId);
+    return asNumber(row?.total, 0);
   }
 
   getLastTradedAt(mode: DexMode, mint: string): string | null {

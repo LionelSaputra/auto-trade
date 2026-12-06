@@ -424,6 +424,9 @@ function parseDexScreenerPair(
       : "unknown";
   const url =
     typeof raw.url === "string" && raw.url.trim() ? raw.url.trim() : undefined;
+  const quoteToken = isRecord(raw.quoteToken) ? raw.quoteToken : null;
+  const quoteTokenAddress =
+    typeof quoteToken?.address === "string" ? quoteToken.address.trim() : "";
 
   const liquidity = isRecord(raw.liquidity) ? raw.liquidity : null;
   const volume = isRecord(raw.volume) ? raw.volume : null;
@@ -451,6 +454,7 @@ function parseDexScreenerPair(
     ...(url !== undefined ? { url } : {}),
     priceUsd: Math.max(0, toFiniteNumber(raw.priceUsd, 0)),
     priceNative: toOptionalFiniteNumber(raw.priceNative),
+    ...(quoteTokenAddress ? { quoteTokenAddress } : {}),
     liquidityUsd: Math.max(0, toFiniteNumber(liquidity?.usd, 0)),
     volume5mUsd: Math.max(0, toFiniteNumber(volume?.m5, 0)),
     volume1hUsd: Math.max(0, toFiniteNumber(volume?.h1, 0)),
@@ -1236,8 +1240,12 @@ export async function fetchJupiterQuote(
     throw new Error("Respons Jupiter quote tidak valid.");
   }
 
-  if (!isDecimalIntString(data.outAmount) || BigInt(data.outAmount) <= 0n) {
-    throw new Error("Jupiter quote mengembalikan outAmount tidak valid atau nol.");
+  // Distinct texts: the engine reads only "outAmount nol" (a real zero) as a no-route signal.
+  if (!isDecimalIntString(data.outAmount)) {
+    throw new Error("Jupiter quote mengembalikan outAmount tidak valid.");
+  }
+  if (BigInt(data.outAmount) <= 0n) {
+    throw new Error("Jupiter quote mengembalikan outAmount nol (tidak ada rute/likuiditas).");
   }
 
   const resolvedInAmount =

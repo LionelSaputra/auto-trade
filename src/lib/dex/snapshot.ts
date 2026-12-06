@@ -1,6 +1,11 @@
 import type { DexDatabase } from "./db";
 import { computeModeDailyPnlSol, getLocalDayKey } from "./riskAndExit";
-import type { DexDashboardSnapshot, DexWalletPublicStatus } from "./types";
+import type {
+  DexClosedTrade,
+  DexDashboardSnapshot,
+  DexMode,
+  DexWalletPublicStatus,
+} from "./types";
 
 export interface DexSnapshotRuntime {
   workerOnline: boolean;
@@ -10,6 +15,21 @@ export interface DexSnapshotRuntime {
   solUsdPrice: number | null;
   walletStatus: DexWalletPublicStatus;
   nowMs: number;
+}
+
+/** Note marker written by boot recovery when a live buy may have landed without a tracked position. */
+export const UNTRACKED_BUY_MARKER = "TANPA SL/TP";
+const UNTRACKED_BUY_WINDOW_MS = 7 * 86_400_000;
+
+/** Trades closed since local midnight: the daily-PnL input shared by the dashboard and the kill switch. */
+export function listTodayClosedTrades(
+  db: DexDatabase,
+  nowMs: number,
+  mode?: DexMode
+): DexClosedTrade[] {
+  const midnight = new Date(nowMs);
+  midnight.setHours(0, 0, 0, 0);
+  return db.listClosedTrades({ mode, sinceIso: midnight.toISOString() });
 }
 
 /**
@@ -23,11 +43,12 @@ export function buildDexSnapshotFromDb(
   const dayKey = getLocalDayKey(new Date(runtime.nowMs));
   const positions = db.listPositions();
   const closedTrades = db.listClosedTrades({ limit: 200 });
+  const todayTrades = listTodayClosedTrades(db, runtime.nowMs);
   const dailyPnl = (mode: "paper" | "live") =>
     computeModeDailyPnlSol({
       mode,
       dayKey,
-      closedTradesToday: closedTrades,
+      closedTradesToday: todayTrades,
       openAndParkedPositions: positions,
     });
 
@@ -49,6 +70,15 @@ export function buildDexSnapshotFromDb(
     pendingApprovals: db
       .listPendingApprovals("PENDING")
       .filter((a) => Date.parse(a.expiresAt) > runtime.nowMs),
+    // Approvals exist only for live buys, so every FAILED row is a live one.
+    untrackedLiveBuys: db
+      .listPendingApprovals("FAILED")
+      .filter(
+        (a) =>
+          a.note?.includes(UNTRACKED_BUY_MARKER) &&
+          a.resolvedAt !== null &&
+          runtime.nowMs - Date.parse(a.resolvedAt) < UNTRACKED_BUY_WINDOW_MS
+      ),
     recentScanEvents: db.listScanEvents(100),
     closedTrades,
     filterVersions: db.listFilterVersions(50),

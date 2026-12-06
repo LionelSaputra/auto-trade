@@ -145,7 +145,9 @@ export interface DexPairSnapshot {
   dexId: string;
   url?: string;
   priceUsd: number;
+  /** Price in units of the pair's quote token (SOL only when quoteTokenAddress is the WSOL mint). */
   priceNative?: number;
+  quoteTokenAddress?: string;
   liquidityUsd: number;
   volume5mUsd: number;
   volume1hUsd: number;
@@ -455,6 +457,8 @@ export interface DexDashboardSnapshot {
   walletStatus: DexWalletPublicStatus;
   positions: DexPosition[];
   pendingApprovals: DexPendingApproval[];
+  /** FAILED live buys that may have landed without a tracked position (no SL/TP), last 7 days. */
+  untrackedLiveBuys: DexPendingApproval[];
   recentScanEvents: DexScanEvent[];
   closedTrades: DexClosedTrade[];
   filterVersions: DexFilterVersion[];
