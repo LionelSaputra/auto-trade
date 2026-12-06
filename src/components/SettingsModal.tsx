@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import {
   AlertTriangle,
   CheckCircle2,
+  Coins,
   Cpu,
   Database,
   Eye,
@@ -17,6 +18,12 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import DexSettingsSection, {
+  buildDexSettingsPayload,
+  createDexSettingsDraft,
+  type DexSettingsDraft,
+} from "@/components/dex/DexSettingsSection";
+import type { DexSettingsPublic } from "@/lib/dex/types";
 import type {
   AiSettingsPublic,
   AiSettingsUpdateInput,
@@ -26,10 +33,14 @@ import type {
   MarketDataTestResult,
 } from "@/lib/types";
 
+type SettingsTab = "ai" | "market" | "dex";
+
 interface SettingsModalProps {
   open: boolean;
   onClose: () => void;
   onSaved: () => void;
+  /** Tab to show when the modal opens (e.g. "dex" from the DEX Bot workspace). */
+  initialTab?: SettingsTab;
 }
 
 type PresetId = "anthropic" | "openai" | "openrouter" | "ollama" | "custom";
@@ -111,6 +122,7 @@ export default function SettingsModal({
   open,
   onClose,
   onSaved,
+  initialTab,
 }: SettingsModalProps) {
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -127,7 +139,11 @@ export default function SettingsModal({
   const [model, setModel] = useState("claude-3-5-sonnet-latest");
   const [timeoutSec, setTimeoutSec] = useState<string>("45");
   const [activePreset, setActivePreset] = useState<PresetId>("anthropic");
-  const [settingsTab, setSettingsTab] = useState<"ai" | "market">("ai");
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>("ai");
+  const [dexPublic, setDexPublic] = useState<DexSettingsPublic | null>(null);
+  const [dexDraft, setDexDraft] = useState<DexSettingsDraft>(() =>
+    createDexSettingsDraft(null)
+  );
 
   const [marketDataProvider, setMarketDataProvider] =
     useState<MarketDataProvider>("none");
@@ -242,6 +258,8 @@ export default function SettingsModal({
         setMarketDataProvider(nextMdProvider);
         setHasMarketKey(Boolean(body.hasMarketDataApiKey));
         setMarketKeyMasked(body.marketDataApiKeyMasked ?? "");
+        setDexPublic(body.dex ?? null);
+        setDexDraft(createDexSettingsDraft(body.dex ?? null));
       } catch (err) {
         if ((err as Error).name === "AbortError") return;
         setLoadError(
@@ -259,6 +277,10 @@ export default function SettingsModal({
     void fetchSettings();
     return () => controller.abort();
   }, [open, reloadKey]);
+
+  useEffect(() => {
+    if (open && initialTab) setSettingsTab(initialTab);
+  }, [open, initialTab]);
 
   // Close on Escape key
   useEffect(() => {
@@ -449,10 +471,20 @@ export default function SettingsModal({
     setSaveSuccess(false);
 
     try {
+      // A DEX-only save sends just `dex` (env-derived AI values stay unpersisted); otherwise
+      // typed edits from both tabs go together so neither is silently dropped.
+      const dex = buildDexSettingsPayload(dexDraft, dexPublic);
+      const aiDirty = Boolean(
+        apiKey.trim() || clearApiKey || marketDataApiKey.trim() || clearMarketKey
+      );
+      const payload =
+        settingsTab === "dex" && !aiDirty
+          ? { dex }
+          : { ...buildPayload(), ...(Object.keys(dex).length > 0 ? { dex } : {}) };
       const res = await fetch("/api/settings", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(buildPayload()),
+        body: JSON.stringify(payload),
       });
 
       const body = (await res.json().catch(() => ({}))) as Partial<
@@ -474,6 +506,8 @@ export default function SettingsModal({
       setMarketKeyMasked(body.marketDataApiKeyMasked ?? "");
       setMarketDataApiKey("");
       setClearMarketKey(false);
+      setDexPublic(body.dex ?? null);
+      setDexDraft(createDexSettingsDraft(body.dex ?? null));
       setSaveSuccess(true);
 
       onSaved();
@@ -572,7 +606,7 @@ export default function SettingsModal({
               )}
 
               {/* Settings Sub-Tabs: AI LLM vs Market Data */}
-              <div className="grid grid-cols-2 gap-1.5 rounded-sm border border-[#cfc5b0] bg-[#ebe5d6] p-1">
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 rounded-sm border border-[#cfc5b0] bg-[#ebe5d6] p-1">
                 <button
                   type="button"
                   onClick={() => setSettingsTab("ai")}
@@ -597,9 +631,31 @@ export default function SettingsModal({
                   <Database className="h-3.5 w-3.5" />
                   <span>Data Pasar (Opsional)</span>
                 </button>
+                <button
+                  type="button"
+                  onClick={() => setSettingsTab("dex")}
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-bold transition cursor-pointer ${
+                    settingsTab === "dex"
+                      ? "bg-[#12231e] text-[#f6f3eb]"
+                      : "text-[#4a463e] hover:text-[#14221c]"
+                  }`}
+                >
+                  <Coins className="h-3.5 w-3.5" />
+                  <span>Solana / DEX API</span>
+                </button>
               </div>
 
-              {settingsTab === "market" ? (
+              {settingsTab === "dex" ? (
+                <DexSettingsSection
+                  pub={dexPublic}
+                  draft={dexDraft}
+                  onChange={(next) => {
+                    setDexDraft(next);
+                    setSaveError(null);
+                  }}
+                  disabled={Boolean(loadError) || saving}
+                />
+              ) : settingsTab === "market" ? (
                 <div className="space-y-4">
                   <div className="rounded-sm border border-[#157347]/40 bg-[#e7f5ee] px-3.5 py-3 text-xs text-[#14221c] leading-relaxed">
                     <strong className="text-[#0f5b38]">
@@ -1173,19 +1229,21 @@ export default function SettingsModal({
 
           {/* Action Footer */}
           <div className="flex flex-wrap items-center justify-between gap-2.5 rule-double-top pt-4">
-            <button
-              type="button"
-              onClick={() => void handleTestConnection()}
-              disabled={loading || Boolean(loadError) || testing || saving}
-              className="inline-flex items-center gap-1.5 rounded-sm border border-[#cfc5b0] bg-[#ebe5d6] px-3.5 py-2 text-xs font-semibold text-[#14221c] hover:bg-[#f3ebd9] disabled:opacity-50 transition cursor-pointer"
-            >
-              {testing ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin text-[#b45309]" />
-              ) : (
-                <PlugZap className="h-3.5 w-3.5 text-[#b45309]" />
-              )}
-              <span>{testing ? "Menguji..." : "Tes Koneksi"}</span>
-            </button>
+            {settingsTab !== "dex" && (
+              <button
+                type="button"
+                onClick={() => void handleTestConnection()}
+                disabled={loading || Boolean(loadError) || testing || saving}
+                className="inline-flex items-center gap-1.5 rounded-sm border border-[#cfc5b0] bg-[#ebe5d6] px-3.5 py-2 text-xs font-semibold text-[#14221c] hover:bg-[#f3ebd9] disabled:opacity-50 transition cursor-pointer"
+              >
+                {testing ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[#b45309]" />
+                ) : (
+                  <PlugZap className="h-3.5 w-3.5 text-[#b45309]" />
+                )}
+                <span>{testing ? "Menguji..." : "Tes Koneksi"}</span>
+              </button>
+            )}
 
             <div className="flex items-center gap-2 ml-auto">
               <button

@@ -4,6 +4,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertCircle,
   BarChart3,
+  Bot,
   Briefcase,
   Calculator,
   CandlestickChart,
@@ -67,8 +68,9 @@ import PositionSizerPanel from "@/components/PositionSizerPanel";
 import ScreenerPanel from "@/components/ScreenerPanel";
 import PaperPortfolioPanel from "@/components/PaperPortfolioPanel";
 import SettingsModal from "@/components/SettingsModal";
+import DexBotPanel from "@/components/dex/DexBotPanel";
 
-type ActiveTab = "analyze" | "screener" | "portfolio";
+type ActiveTab = "analyze" | "screener" | "portfolio" | "dex";
 type AnalyzeSubTab = "overview" | "ai" | "fundamentals" | "execute";
 
 const WATCHLIST_BATCH_LIMIT = 15;
@@ -843,7 +845,7 @@ export default function HomePage() {
             </div>
           </div>
 
-          {/* Main Tab Switcher (3 Tabs) */}
+          {/* Main Tab Switcher (4 Tabs) */}
           <nav
             aria-label="Navigasi Utama"
             className="inline-flex flex-wrap items-center gap-1 rounded border border-[#2b473e] bg-[#0d1a16] p-1"
@@ -891,6 +893,19 @@ export default function HomePage() {
                 </span>
               )}
             </button>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab("dex")}
+              className={`inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-bold transition cursor-pointer ${
+                activeTab === "dex"
+                  ? "bg-[#1f3b32] text-white border border-[#d97706]"
+                  : "text-[#c7c0ae] hover:text-white border border-transparent"
+              }`}
+            >
+              <Bot className="h-3.5 w-3.5" />
+              <span>DEX Bot</span>
+            </button>
           </nav>
 
           {/* Global Horizon Toggle */}
@@ -923,17 +938,21 @@ export default function HomePage() {
 
       {/* Main Content Container */}
       <main className="mx-auto w-full max-w-[1440px] flex-1 px-4 sm:px-6 py-4 space-y-4">
-        {/* Global Regime Gate Banner */}
-        <RegimeBanner
-          regime={regime}
-          loading={regimeLoading}
-          error={regimeError}
-          regimeMode={regimeMode}
-          onChangeRegimeMode={handleChangeRegimeMode}
-          onRefresh={() => void fetchRegime()}
-        />
+        {/* Global Regime Gate Banner (stock/crypto analysis only; the DEX Bot has its own risk gates) */}
+        {activeTab !== "dex" && (
+          <RegimeBanner
+            regime={regime}
+            loading={regimeLoading}
+            error={regimeError}
+            regimeMode={regimeMode}
+            onChangeRegimeMode={handleChangeRegimeMode}
+            onRefresh={() => void fetchRegime()}
+          />
+        )}
 
-        {activeTab === "analyze" ? (
+        {activeTab === "dex" ? (
+          <DexBotPanel onOpenSettings={() => setSettingsOpen(true)} />
+        ) : activeTab === "analyze" ? (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
             {/* Left Sidebar: Watchlist */}
             <div className="order-2 lg:order-1 lg:col-span-4 xl:col-span-3 lg:sticky lg:top-[76px]">
@@ -1338,6 +1357,7 @@ export default function HomePage() {
       {/* AI Settings Modal */}
       <SettingsModal
         open={settingsOpen}
+        initialTab={activeTab === "dex" ? "dex" : undefined}
         onClose={() => setSettingsOpen(false)}
         onSaved={() => {
           void fetchLlmStatus();
@@ -1348,8 +1368,9 @@ export default function HomePage() {
       {/* Broadsheet Footer */}
       <footer className="border-t border-[#cfc5b0] bg-[#ebe5d6] py-3.5 px-4 sm:px-6 text-center text-[11px] text-[#5c584e]">
         LiTrade · Alat bantu analisis &amp; simulasi paper trading untuk edukasi
-        pemula — bukan nasihat keuangan dan tidak mengeksekusi transaksi uang
-        asli.
+        pemula — bukan nasihat keuangan. Hanya tab DEX Bot mode LIVE yang dapat
+        mengeksekusi transaksi uang asli dari burner wallet Anda; gunakan dana
+        kecil yang siap hilang.
       </footer>
     </div>
   );
