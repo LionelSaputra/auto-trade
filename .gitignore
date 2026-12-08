@@ -42,6 +42,7 @@ yarn-error.log*
 .litrade.dex-worker.lock
 
 # internal design/planning artifacts
+.claude/
 .impeccable/
 DESIGN.md
 PRODUCT.md

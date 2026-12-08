@@ -2,7 +2,7 @@
 
 Aplikasi web edukasi trading berbasis **Next.js (App Router)**, **TypeScript**, **Tailwind CSS v4**, dan **TradingView Lightweight Charts** untuk menganalisis saham Indonesia (`.JK`), saham AS, aset kripto (`-USD`), dan emas (`GC=F`), lengkap dengan manajemen risiko dan simulasi *paper trading*.
 
-> **Disclaimer Edukasi:** Seluruh sinyal, level *entry/stop-loss/target*, hasil backtest, dan opini AI pada aplikasi ini dibuat semata-mata untuk tujuan edukasi serta simulasi — **bukan** nasihat keuangan dan **tidak** mengeksekusi transaksi uang asli.
+> **Disclaimer Edukasi & Risiko:** Seluruh sinyal, level *entry/stop-loss/target*, hasil backtest, dan opini AI pada aplikasi ini dibuat semata-mata untuk tujuan edukasi serta simulasi — **bukan** nasihat keuangan. Secara *default* aplikasi berjalan dalam mode simulasi (*paper trading*); **hanya tab DEX Bot mode LIVE** yang dapat mengeksekusi transaksi swap Solana menggunakan uang asli apabila Anda secara eksplisit mengonfigurasi *private key* burner wallet di `.env.local`. Gunakan hanya dana kecil yang siap hilang.
 
 ---
 
@@ -23,13 +23,15 @@ Aplikasi web edukasi trading berbasis **Next.js (App Router)**, **TypeScript**, 
 - **AI Analis & Tanya AI (Opsional):**
   - Berjalan 100% gratis tanpa API key menggunakan **Mode Kuantitatif Lokal**.
   - Dapat dihubungkan lewat modal **Pengaturan** ke **Anthropic**, **OpenAI / OpenRouter**, atau **Ollama lokal** untuk opini independen (*Bull vs Bear Case*) dan *chat* berbasis konteks aset.
+- **Solana DEX Trading Bot (Paper & Live Opsional):**
+  - Pipeline 6 tahap berbasis worker lokal (`127.0.0.1`) dan SQLite: *trigger* DexScreener + Helius WebSocket, *custom filter*, *fail-closed safety gate* (mint/freeze authority, Token-2022 extensions, holder concentration, Mobula security, simulasi *round-trip* Jupiter), *LLM Second-Opinion Gate* opsional, eksekusi *Paper* atau *Live* (Semi-Auto / Full-Auto) via Jupiter, monitor keluar TP/SL/Trailing/Time-Stop 24/7, serta *Self-Learning* postmortem dengan *1-click rollback*.
 
 ---
 
 ## Cara Menjalankan Secara Lokal
 
 ### Prasyarat
-- **Node.js** >= 20
+- **Node.js** >= 22.5 (dibutuhkan `node:sqlite` bawaan untuk fitur DEX Bot; disarankan Node.js 22 LTS / 24+)
 - **npm**
 
 ### Instalasi & Menjalankan
@@ -45,9 +47,13 @@ Buka `http://localhost:3000` di browser.
 | Perintah | Kegunaan |
 | :--- | :--- |
 | `npm run dev` | Menjalankan server pengembangan Next.js (`--use-system-ca`) |
-| `npm run build` | Membangun aplikasi untuk produksi |
+| `npm run dev:dex` | Menjalankan Next.js *dev server* bersama *background worker* DEX Bot |
+| `npm run build` | Membangun aplikasi untuk produksi (`--use-system-ca`) |
 | `npm run start` | Menjalankan hasil *build* produksi pada host `127.0.0.1` |
-| `npm test` | Menjalankan seluruh unit test (`tests/core.test.ts` via `tsx`) |
+| `npm run start:dex` | Menjalankan *build* produksi bersama *background worker* DEX Bot |
+| `npm run dex:worker` | Menjalankan *background worker* DEX Bot saja secara terpisah |
+| `npm test` | Menjalankan seluruh unit test inti + DEX (`node scripts/run-tests.mjs`) |
+| `npm run test:dex` | Menjalankan khusus suite unit test DEX Bot |
 | `npx tsc --noEmit` | Memeriksa tipe TypeScript |
 
 ---
@@ -64,6 +70,7 @@ Jika ingin mengaktifkan **AI LLM** atau cadangan **Data Pasar** (Finnhub / FMP):
    ANTHROPIC_API_KEY=
    ANTHROPIC_MODEL=claude-3-5-sonnet-latest
    ```
+3. Untuk **Solana DEX Bot**, API key **Helius**, **Mobula**, **Jupiter**, serta notifikasi **Telegram / Discord** dapat diatur lewat modal **Pengaturan → tab DEX Bot** (disimpan lokal di `.litrade.settings.json`). Khusus mode **LIVE**, *private key* burner wallet (`SOLANA_BOT_PRIVATE_KEY`) hanya dibaca dari `.env.local` oleh worker lokal dan tidak pernah dikirim ke browser — **jangan pernah** memakai wallet utama.
 
 ---
 
