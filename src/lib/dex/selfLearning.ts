@@ -3,13 +3,8 @@ import {
   getResolvedAiSettings,
   isApiKeyOptional,
   isReasoningModelName,
-  type ResolvedAiSettings,
 } from "../aiSettings";
-import {
-  callConfiguredLlm,
-  redactSecrets,
-  stripThinkingBlocks,
-} from "../llmClient";
+import { callConfiguredLlm, stripThinkingBlocks } from "../llmClient";
 import type { DexDatabase } from "./db";
 import {
   clampFilterConfig,
@@ -99,10 +94,6 @@ interface LogicalTrade {
   closedAt: string;
   entrySnapshot: DexEntrySnapshot | null;
 }
-
-type LlmCallResult =
-  | { ok: true; text: string; truncated: boolean }
-  | { ok: false; error: string };
 
 function roundTo(value: number, decimals: number): number {
   if (!Number.isFinite(value)) return 0;
@@ -497,90 +488,6 @@ export function computeDeterministicLearningStats(
   };
 }
 
-function formatSafeLlmError(
-  err: unknown,
-  settings: ResolvedAiSettings,
-  httpStatus?: number,
-  aborted = false
-): string {
-  let msg: string;
-  if (typeof httpStatus === "number") {
-    if (httpStatus === 401 || httpStatus === 403) {
-      msg = `Autentikasi API key AI ditolak (HTTP ${httpStatus}). Periksa API key di Pengaturan AI.`;
-    } else if (httpStatus === 404) {
-      msg =
-        "Endpoint atau model AI tidak ditemukan (HTTP 404). Periksa Base URL, Provider, dan nama Model di Pengaturan AI.";
-    } else if (httpStatus === 429) {
-      msg =
-        "Batas permintaan (rate limit / kuota) layanan AI tercapai (HTTP 429). Coba lagi beberapa saat.";
-    } else if (httpStatus >= 500) {
-      msg = `Layanan AI sedang mengalami gangguan server (HTTP ${httpStatus}).`;
-    } else {
-      msg = `Layanan AI mengembalikan respons error (HTTP ${httpStatus}).`;
-    }
-  } else if (aborted || (err instanceof Error && err.name === "AbortError")) {
-    const sec = Math.max(1, Math.round(settings.timeoutMs / 1000));
-    msg = `Permintaan analisis AI Self-Learning timeout melebihi ${sec} detik.`;
-  } else {
-    const hostHint =
-      settings.baseUrlHost && settings.baseUrlHost !== "invalid-url"
-        ? ` (${settings.baseUrlHost})`
-        : "";
-    msg = `Gagal terhubung ke layanan AI${hostHint}. Periksa koneksi internet atau konfigurasi Pengaturan AI.`;
-  }
-  return redactSecrets(msg, settings.apiKey ? [settings.apiKey] : []);
-}
-
-async function callSelfLearningLlm(params: {
-  settings: ResolvedAiSettings;
-  systemPrompt: string;
-  userPrompt: string;
-  fetchImpl: typeof fetch;
-}): Promise<LlmCallResult> {
-  const { settings, systemPrompt, userPrompt, fetchImpl } = params;
-  const maxTokens = isReasoningModelName(settings.model) ? 4096 : 1800;
-
-  const res = await callConfiguredLlm({
-    settings,
-    systemPrompt,
-    messages: [{ role: "user", content: userPrompt }],
-    maxTokens,
-    temperature: 0.2,
-    fetchImpl,
-  });
-
-  if (res.ok) {
-    return res;
-  }
-  if (res.kind === "http") {
-    return {
-      ok: false,
-      error: formatSafeLlmError(null, settings, res.httpStatus),
-    };
-  }
-  if (res.kind === "timeout") {
-    return {
-      ok: false,
-      error: formatSafeLlmError(null, settings, undefined, true),
-    };
-  }
-  if (res.kind === "empty") {
-    return {
-      ok: false,
-      error: res.truncated
-        ? "Respons AI Self-Learning terpotong sebelum jawaban selesai (batas token)."
-        : "Server AI mengembalikan jawaban kosong.",
-    };
-  }
-  if (res.kind === "invalid_json") {
-    return { ok: false, error: res.error };
-  }
-  return {
-    ok: false,
-    error: formatSafeLlmError(null, settings, undefined, false),
-  };
-}
-
 function sanitizeAllowedFilterDiff(raw: unknown): Partial<DexFilterConfig> {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return {};
@@ -820,12 +727,19 @@ export async function generateLearningProposal(input: {
     worstTrades,
   };
 
-  const llmRes = await callSelfLearningLlm({
+  const llmRes = await callConfiguredLlm({
     settings: aiSettings,
     systemPrompt,
-    userPrompt: `Lakukan postmortem dan buat usulan perbaikan filter:\n${JSON.stringify(
-      userPayload
-    )}`,
+    messages: [
+      {
+        role: "user",
+        content: `Lakukan postmortem dan buat usulan perbaikan filter:\n${JSON.stringify(
+          userPayload
+        )}`,
+      },
+    ],
+    maxTokens: isReasoningModelName(aiSettings.model) ? 4096 : 1800,
+    temperature: 0.2,
     fetchImpl: input.fetchImpl ?? fetch,
   });
 

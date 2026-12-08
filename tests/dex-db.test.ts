@@ -865,4 +865,58 @@ describe("DexDatabase (node:sqlite Persistence Layer)", () => {
       cleanupDbFiles(cutDb);
     }
   });
+
+  it("migrates legacy mode_state table missing kill_switch_reset_at on open", () => {
+    const legacyDb = makeTempDbPath("legacy-migrate");
+    let raw: DatabaseSync | null = null;
+    let db: DexDatabase | null = null;
+    let reopened: DexDatabase | null = null;
+    try {
+      raw = new DatabaseSync(legacyDb);
+      raw.exec(`
+        CREATE TABLE mode_state (
+          mode TEXT PRIMARY KEY CHECK (mode IN ('paper', 'live')),
+          kill_switch_active INTEGER NOT NULL DEFAULT 0,
+          kill_switch_reason TEXT,
+          day_key TEXT NOT NULL,
+          start_of_day_equity_sol REAL NOT NULL DEFAULT 0,
+          consecutive_losses INTEGER NOT NULL DEFAULT 0,
+          updated_at TEXT NOT NULL
+        );
+        INSERT INTO mode_state (
+          mode, kill_switch_active, kill_switch_reason, day_key,
+          start_of_day_equity_sol, consecutive_losses, updated_at
+        ) VALUES ('paper', 1, 'Loss lama', '2026-12-08', 10, 2, '2026-12-08T01:00:00.000Z');
+      `);
+      raw.close();
+      raw = null;
+
+      db = new DexDatabase(legacyDb);
+      const before = db.getModeState("paper", "2026-12-08");
+      assert.equal(before.killSwitchActive, true);
+      assert.equal(before.killSwitchResetAt, null);
+
+      const resetIso = "2026-12-08T02:30:00.000Z";
+      db.saveModeState({
+        ...before,
+        killSwitchActive: false,
+        killSwitchReason: null,
+        killSwitchResetAt: resetIso,
+        consecutiveLosses: 0,
+        updatedAt: resetIso,
+      });
+      db.close();
+      db = null;
+
+      reopened = new DexDatabase(legacyDb);
+      const after = reopened.getModeState("paper", "2026-12-08");
+      assert.equal(after.killSwitchActive, false);
+      assert.equal(after.killSwitchResetAt, resetIso);
+    } finally {
+      if (raw?.isOpen) raw.close();
+      db?.close();
+      reopened?.close();
+      cleanupDbFiles(legacyDb);
+    }
+  });
 });

@@ -41,10 +41,6 @@ export class InvalidChatRequestError extends Error {
   }
 }
 
-type LlmCallResult =
-  | { ok: true; text: string; truncated: boolean }
-  | { ok: false; error: string; truncated?: boolean; timedOut?: boolean };
-
 // shortcut: in-memory Map cache, upgrade to Redis if deployed multi-instance
 const opinionCache = new Map<
   string,
@@ -83,109 +79,14 @@ export function getLlmStatus(filePath?: string): LlmStatusResponse {
   };
 }
 
-function formatSafeAiError(
-  err: unknown,
-  httpStatus?: number,
-  baseUrlHost?: string,
-  timeoutMs?: number,
-  model?: string
-): string {
-  if (typeof httpStatus === "number") {
-    if (httpStatus === 401 || httpStatus === 403) {
-      return `Autentikasi API key AI ditolak (HTTP ${httpStatus}). Periksa API key di Pengaturan AI atau .env.local.`;
-    }
-    if (httpStatus === 404) {
-      return "Endpoint atau model AI tidak ditemukan (HTTP 404). Periksa Base URL, Provider, dan nama Model di Pengaturan AI.";
-    }
-    if (httpStatus === 429) {
-      return "Batas permintaan (rate limit / kuota) layanan AI tercapai (HTTP 429). Coba lagi beberapa saat.";
-    }
-    if (httpStatus >= 500) {
-      return `Layanan AI sedang mengalami gangguan server (HTTP ${httpStatus}).`;
-    }
-    return `Layanan AI mengembalikan respons error (HTTP ${httpStatus}).`;
-  }
-
-  if (err instanceof Error && err.name === "AbortError") {
-    const secLabel =
-      typeof timeoutMs === "number" && Number.isFinite(timeoutMs)
-        ? `${Math.max(1, Math.round(timeoutMs / 1000))} detik`
-        : "batas waktu";
-    const modelHint = model ? ` (model ${model})` : "";
-    return `Permintaan ke layanan AI timeout melebihi ${secLabel}${modelHint}. Model reasoning/Opus umumnya membutuhkan 30–60 detik — naikkan Timeout di Pengaturan AI.`;
-  }
-
-  const hostHint =
-    baseUrlHost && baseUrlHost !== "invalid-url" ? ` (${baseUrlHost})` : "";
-  return `Gagal terhubung ke layanan AI${hostHint}. Periksa koneksi internet atau Base URL di Pengaturan AI.`;
-}
-
-async function callLlm(params: {
+function callLlm(params: {
   settings: ResolvedAiSettings;
   systemPrompt: string;
   messages: AiChatMessage[];
   maxTokens: number;
   temperature?: number;
-}): Promise<LlmCallResult> {
-  const { settings, systemPrompt, messages, maxTokens, temperature = 0.2 } =
-    params;
-
-  const res = await callConfiguredLlm({
-    settings,
-    systemPrompt,
-    messages,
-    maxTokens,
-    temperature,
-  });
-
-  if (res.ok) {
-    return res;
-  }
-
-  if (res.kind === "http") {
-    return {
-      ok: false,
-      error: formatSafeAiError(null, res.httpStatus, settings.baseUrlHost),
-    };
-  }
-  if (res.kind === "timeout") {
-    const abortErr = new Error("timeout");
-    abortErr.name = "AbortError";
-    return {
-      ok: false,
-      timedOut: true,
-      error: formatSafeAiError(
-        abortErr,
-        undefined,
-        settings.baseUrlHost,
-        settings.timeoutMs,
-        settings.model
-      ),
-    };
-  }
-  if (res.kind === "empty") {
-    return {
-      ok: false,
-      truncated: res.truncated,
-      error: res.truncated
-        ? "Respons AI terpotong sebelum jawaban selesai (batas token). Coba lagi atau gunakan model yang lebih ringkas."
-        : "Server AI mengembalikan jawaban kosong.",
-    };
-  }
-  if (res.kind === "invalid_json") {
-    return { ok: false, error: res.error };
-  }
-  return {
-    ok: false,
-    timedOut: false,
-    error: formatSafeAiError(
-      null,
-      undefined,
-      settings.baseUrlHost,
-      settings.timeoutMs,
-      settings.model
-    ),
-  };
+}) {
+  return callConfiguredLlm(params);
 }
 
 function parseStringArray(value: unknown): string[] {

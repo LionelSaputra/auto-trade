@@ -3,6 +3,9 @@ import {
   resolveOpenAiChatUrl,
   type ResolvedAiSettings,
 } from "./aiSettings";
+import { extractUrlSecrets, sanitizeErrorText } from "./dex/clients";
+
+export { extractUrlSecrets, sanitizeErrorText as redactSecrets };
 
 export interface LlmChatMessage {
   role: "user" | "assistant";
@@ -11,14 +14,7 @@ export interface LlmChatMessage {
 
 export type LlmTransportResult =
   | { ok: true; text: string; truncated: boolean }
-  | {
-      ok: false;
-      kind: "http" | "timeout" | "network" | "invalid_json" | "empty";
-      httpStatus?: number;
-      truncated?: boolean;
-      timedOut?: boolean;
-      error: string;
-    };
+  | { ok: false; error: string; truncated?: boolean; timedOut?: boolean };
 
 interface AnthropicMessagesResponse {
   stop_reason?: string | null;
@@ -49,36 +45,6 @@ export function stripThinkingBlocks(raw: string): string {
     .trim();
 }
 
-export function extractUrlSecrets(rawUrl: string): string[] {
-  const secrets: string[] = [];
-  try {
-    const parsed = new URL(rawUrl);
-    for (const [k, v] of parsed.searchParams.entries()) {
-      if (v && (/key|token|secret|auth/i.test(k) || v.length >= 12)) {
-        secrets.push(v);
-      }
-    }
-  } catch {
-    // ignore malformed URL
-  }
-  return secrets;
-}
-
-export function redactSecrets(text: string, secrets: string[]): string {
-  let cleaned = text;
-  for (const secret of secrets) {
-    const trimmed = secret.trim();
-    if (trimmed.length >= 4) {
-      cleaned = cleaned.split(trimmed).join("[REDACTED]");
-      const encoded = encodeURIComponent(trimmed);
-      if (encoded !== trimmed) {
-        cleaned = cleaned.split(encoded).join("[REDACTED]");
-      }
-    }
-  }
-  return cleaned;
-}
-
 function extractOpenAiText(data: OpenAiChatCompletionsResponse): string {
   const content = data.choices?.[0]?.message?.content;
   if (typeof content === "string") {
@@ -102,18 +68,20 @@ function extractAnthropicText(data: AnthropicMessagesResponse): string {
     .trim();
 }
 
-function formatDefaultTransportError(params: {
+function formatTransportError(params: {
   httpStatus?: number;
   timedOut?: boolean;
   timeoutMs: number;
   baseUrlHost: string;
+  model: string;
   secrets: string[];
 }): string {
-  const { httpStatus, timedOut, timeoutMs, baseUrlHost, secrets } = params;
+  const { httpStatus, timedOut, timeoutMs, baseUrlHost, model, secrets } =
+    params;
   let msg: string;
   if (typeof httpStatus === "number") {
     if (httpStatus === 401 || httpStatus === 403) {
-      msg = `Autentikasi API key AI ditolak (HTTP ${httpStatus}). Periksa API key di Pengaturan AI.`;
+      msg = `Autentikasi API key AI ditolak (HTTP ${httpStatus}). Periksa API key di Pengaturan AI atau .env.local.`;
     } else if (httpStatus === 404) {
       msg =
         "Endpoint atau model AI tidak ditemukan (HTTP 404). Periksa Base URL, Provider, dan nama Model di Pengaturan AI.";
@@ -126,13 +94,15 @@ function formatDefaultTransportError(params: {
       msg = `Layanan AI mengembalikan respons error (HTTP ${httpStatus}).`;
     }
   } else if (timedOut) {
-    msg = `Permintaan ke layanan AI timeout melebihi ${timeoutMs}ms.`;
+    const secLabel = `${Math.max(1, Math.round(timeoutMs / 1000))} detik`;
+    const modelHint = model ? ` (model ${model})` : "";
+    msg = `Permintaan ke layanan AI timeout melebihi ${secLabel}${modelHint}. Model reasoning/Opus umumnya membutuhkan 30–60 detik — naikkan Timeout di Pengaturan AI.`;
   } else {
     const hostHint =
       baseUrlHost && baseUrlHost !== "invalid-url" ? ` (${baseUrlHost})` : "";
-    msg = `Gagal terhubung ke layanan AI${hostHint}.`;
+    msg = `Gagal terhubung ke layanan AI${hostHint}. Periksa koneksi internet atau Base URL di Pengaturan AI.`;
   }
-  return redactSecrets(msg, secrets);
+  return sanitizeErrorText(msg, secrets);
 }
 
 /**
@@ -245,12 +215,11 @@ export async function callConfiguredLlm(params: {
       await res.body?.cancel().catch(() => undefined);
       return {
         ok: false,
-        kind: "http",
-        httpStatus: res.status,
-        error: formatDefaultTransportError({
+        error: formatTransportError({
           httpStatus: res.status,
           timeoutMs,
           baseUrlHost: settings.baseUrlHost,
+          model: settings.model,
           secrets,
         }),
       };
@@ -270,19 +239,18 @@ export async function callConfiguredLlm(params: {
       if (isAbort) {
         return {
           ok: false,
-          kind: "timeout",
           timedOut: true,
-          error: formatDefaultTransportError({
+          error: formatTransportError({
             timedOut: true,
             timeoutMs,
             baseUrlHost: settings.baseUrlHost,
+            model: settings.model,
             secrets,
           }),
         };
       }
       return {
         ok: false,
-        kind: "invalid_json",
         error: "Respons server AI tidak dapat diurai sebagai JSON valid.",
       };
     }
@@ -302,10 +270,9 @@ export async function callConfiguredLlm(params: {
     if (!text) {
       return {
         ok: false,
-        kind: "empty",
         truncated,
         error: truncated
-          ? "Respons AI terpotong sebelum jawaban selesai (batas token)."
+          ? "Respons AI terpotong sebelum jawaban selesai (batas token). Coba lagi atau gunakan model yang lebih ringkas."
           : "Server AI mengembalikan jawaban kosong.",
       };
     }
@@ -319,12 +286,12 @@ export async function callConfiguredLlm(params: {
         (err.name === "AbortError" || err.name === "TimeoutError"));
     return {
       ok: false,
-      kind: isAbort ? "timeout" : "network",
       timedOut: isAbort,
-      error: formatDefaultTransportError({
+      error: formatTransportError({
         timedOut: isAbort,
         timeoutMs,
         baseUrlHost: settings.baseUrlHost,
+        model: settings.model,
         secrets,
       }),
     };

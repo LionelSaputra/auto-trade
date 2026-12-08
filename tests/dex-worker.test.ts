@@ -1879,7 +1879,8 @@ describe("DEX worker IPC server (loopback HTTP + SSE)", () => {
       await h.engine.monitorTick();
       assert.equal(h.engine.db.getModeState("paper", dayKey).killSwitchActive, false);
       assert.equal(alerts.length, 1);
-      assert.equal(h.engine.getSnapshot().dailyPnl.paper.realizedSol, 0);
+      // Dashboard still displays true realized loss for the calendar day (not hidden by reset).
+      assert.ok(h.engine.getSnapshot().dailyPnl.paper.realizedSol < -0.3);
 
       // A NEW losing trade closed strictly after the reset timestamp must trip Kill-Switch again.
       h.market.sellLamportsPerRaw = 0.1;

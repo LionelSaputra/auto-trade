@@ -2,7 +2,6 @@ import {
   getResolvedAiSettings,
   isApiKeyOptional,
   isReasoningModelName,
-  type ResolvedAiSettings,
 } from "../aiSettings";
 import {
   callConfiguredLlm,
@@ -40,40 +39,6 @@ export interface RunDexLlmGateResult {
   verdict: DexLlmVerdict | null;
   warning?: string;
   blockedReason?: string;
-}
-
-function formatSafeLlmGateError(params: {
-  httpStatus?: number;
-  timedOut?: boolean;
-  timeoutMs: number;
-  baseUrlHost: string;
-  secrets: string[];
-}): string {
-  const { httpStatus, timedOut, timeoutMs, baseUrlHost, secrets } = params;
-
-  let msg: string;
-  if (typeof httpStatus === "number") {
-    if (httpStatus === 401 || httpStatus === 403) {
-      msg = `Autentikasi API key AI ditolak (HTTP ${httpStatus}). Periksa API key di Pengaturan AI.`;
-    } else if (httpStatus === 404) {
-      msg =
-        "Endpoint atau model AI tidak ditemukan (HTTP 404). Periksa Base URL dan nama Model di Pengaturan AI.";
-    } else if (httpStatus === 429) {
-      msg = "Batas permintaan (rate limit) layanan AI tercapai (HTTP 429).";
-    } else if (httpStatus >= 500) {
-      msg = `Layanan AI sedang mengalami gangguan server (HTTP ${httpStatus}).`;
-    } else {
-      msg = `Layanan AI mengembalikan respons error (HTTP ${httpStatus}).`;
-    }
-  } else if (timedOut) {
-    msg = `Permintaan LLM Gate timeout melebihi ${timeoutMs}ms.`;
-  } else {
-    const hostHint =
-      baseUrlHost && baseUrlHost !== "invalid-url" ? ` (${baseUrlHost})` : "";
-    msg = `Gagal terhubung ke layanan AI${hostHint}.`;
-  }
-
-  return redactSecrets(msg, secrets);
 }
 
 /**
@@ -294,73 +259,6 @@ function handleGateFailure(params: {
   };
 }
 
-async function callDexLlmEndpoint(params: {
-  settings: ResolvedAiSettings;
-  timeoutMs: number;
-  systemPrompt: string;
-  userPrompt: string;
-  secrets: string[];
-  fetchImpl?: typeof fetch;
-}): Promise<{ ok: true; text: string } | { ok: false; error: string }> {
-  const { settings, timeoutMs, systemPrompt, userPrompt, secrets, fetchImpl } =
-    params;
-  const maxTokens = isReasoningModelName(settings.model) ? 2048 : 1024;
-
-  const res = await callConfiguredLlm({
-    settings,
-    systemPrompt,
-    messages: [{ role: "user", content: userPrompt }],
-    maxTokens,
-    temperature: 0.2,
-    timeoutMs,
-    secrets,
-    fetchImpl,
-  });
-
-  if (res.ok) {
-    return { ok: true, text: res.text };
-  }
-  if (res.kind === "http") {
-    return {
-      ok: false,
-      error: formatSafeLlmGateError({
-        httpStatus: res.httpStatus,
-        timeoutMs,
-        baseUrlHost: settings.baseUrlHost,
-        secrets,
-      }),
-    };
-  }
-  if (res.kind === "timeout") {
-    return {
-      ok: false,
-      error: formatSafeLlmGateError({
-        timedOut: true,
-        timeoutMs,
-        baseUrlHost: settings.baseUrlHost,
-        secrets,
-      }),
-    };
-  }
-  if (res.kind === "invalid_json" || res.kind === "empty") {
-    return {
-      ok: false,
-      error:
-        res.kind === "empty"
-          ? "Server AI mengembalikan jawaban kosong."
-          : res.error,
-    };
-  }
-  return {
-    ok: false,
-    error: formatSafeLlmGateError({
-      timeoutMs,
-      baseUrlHost: settings.baseUrlHost,
-      secrets,
-    }),
-  };
-}
-
 /**
  * Stage 4 Optional LLM Second-Opinion Gate.
  * Reuses LiTrade's configured Anthropic or OpenAI-compatible provider with a dedicated
@@ -412,11 +310,13 @@ export async function runDexLlmGate(
   const userPrompt = `Evaluasi kandidat DEX Solana berikut:\n${JSON.stringify(payload)}`;
 
   const startedAt = Date.now();
-  const llmRes = await callDexLlmEndpoint({
+  const llmRes = await callConfiguredLlm({
     settings,
-    timeoutMs,
     systemPrompt,
-    userPrompt,
+    messages: [{ role: "user", content: userPrompt }],
+    maxTokens: isReasoningModelName(settings.model) ? 2048 : 1024,
+    temperature: 0.2,
+    timeoutMs,
     secrets,
     fetchImpl,
   });

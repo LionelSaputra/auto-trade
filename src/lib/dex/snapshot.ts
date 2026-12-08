@@ -21,7 +21,7 @@ export interface DexSnapshotRuntime {
 export const UNTRACKED_BUY_MARKER = "TANPA SL/TP";
 const UNTRACKED_BUY_WINDOW_MS = 7 * 86_400_000;
 
-/** Trades closed since local midnight (or strictly after a kill-switch reset today): shared by dashboard and kill switch. */
+/** Trades closed since local midnight (or strictly after a kill-switch reset today when evaluating kill-switch). */
 export function listTodayClosedTrades(
   db: DexDatabase,
   nowMs: number,
@@ -50,18 +50,14 @@ export function buildDexSnapshotFromDb(
   const dayKey = getLocalDayKey(new Date(runtime.nowMs));
   const positions = db.listPositions();
   const closedTrades = db.listClosedTrades({ limit: 200 });
+  const todayTrades = listTodayClosedTrades(db, runtime.nowMs);
   const paperState = db.getModeState("paper", dayKey);
   const liveState = db.getModeState("live", dayKey);
-  const dailyPnl = (mode: "paper" | "live", killSwitchResetAt?: string | null) =>
+  const dailyPnl = (mode: "paper" | "live") =>
     computeModeDailyPnlSol({
       mode,
       dayKey,
-      closedTradesToday: listTodayClosedTrades(
-        db,
-        runtime.nowMs,
-        mode,
-        killSwitchResetAt
-      ),
+      closedTradesToday: todayTrades,
       openAndParkedPositions: positions,
     });
 
@@ -77,8 +73,8 @@ export function buildDexSnapshotFromDb(
       live: liveState,
     },
     dailyPnl: {
-      paper: dailyPnl("paper", paperState.killSwitchResetAt),
-      live: dailyPnl("live", liveState.killSwitchResetAt),
+      paper: dailyPnl("paper"),
+      live: dailyPnl("live"),
     },
     walletStatus: runtime.walletStatus,
     positions,
