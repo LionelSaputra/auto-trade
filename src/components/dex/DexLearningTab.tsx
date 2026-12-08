@@ -4,8 +4,8 @@ import { useState } from "react";
 import { AlertTriangle, BrainCircuit, Check, History, Loader2, Trash2, Undo2, X } from "lucide-react";
 import { formatDateTimeId, formatNumber } from "@/lib/format";
 import type { DexLearningBucketStat, DexLearningStatsReport } from "@/lib/dex/selfLearning";
-import type { DexClosedTrade, DexFilterConfig, DexFilterVersion } from "@/lib/dex/types";
-import { DEX_BTN, type DexSubTabProps, formatSignedSol, pnlTextClass } from "./dexClient";
+import type { DexFilterConfig, DexFilterVersion } from "@/lib/dex/types";
+import { DEX_BTN, type DexSubTabProps, formatSignedSol, pnlTextClass, summarizeClosedTrades } from "./dexClient";
 
 // Mirrors MIN_LEARNING_LOGICAL_TRADES / SMALL_SAMPLE_WARNING_THRESHOLD in src/lib/dex/selfLearning.ts
 // (that module is server-only, so the values are repeated here; the server enforces the minimum).
@@ -30,21 +30,6 @@ const BUCKET_GROUPS: { key: keyof DexLearningStatsReport; label: string }[] = [
   { key: "byTop10HolderPct", label: "Top-10 holder" },
   { key: "byLlmVerdict", label: "Verdict LLM" },
 ];
-
-function logicalTrades(trades: DexClosedTrade[], mode: ModeFilter) {
-  const byPosition = new Map<string, number>();
-  for (const t of trades) {
-    if (mode !== "all" && t.mode !== mode) continue;
-    byPosition.set(t.positionId, (byPosition.get(t.positionId) ?? 0) + t.realizedPnlSol);
-  }
-  const totals = [...byPosition.values()];
-  const wins = totals.filter((v) => v > 0).length;
-  return {
-    count: totals.length,
-    winRatePct: totals.length > 0 ? (wins / totals.length) * 100 : 0,
-    netPnlSol: totals.reduce((s, v) => s + v, 0),
-  };
-}
 
 function isStatsReport(value: unknown): value is DexLearningStatsReport {
   return Boolean(value && typeof value === "object" && Array.isArray((value as DexLearningStatsReport).byExitReason));
@@ -84,7 +69,11 @@ export default function DexLearningTab({ snapshot, busyKeys, runLearning, notify
   const [modeFilter, setModeFilter] = useState<ModeFilter>("all");
   const busy = busyKeys.size > 0;
   const { config, learningProposals, filterVersions, lessons } = snapshot;
-  const summary = logicalTrades(snapshot.closedTrades, modeFilter);
+  const filteredTrades =
+    modeFilter === "all"
+      ? snapshot.closedTrades
+      : snapshot.closedTrades.filter((t) => t.mode === modeFilter);
+  const summary = summarizeClosedTrades(filteredTrades);
   const pending = learningProposals.filter((p) => p.status === "PENDING");
   const latestStats = learningProposals.map((p): unknown => p.stats).find(isStatsReport) ?? null;
   const enabledLessons = lessons.filter((l) => l.enabled).length;
@@ -126,8 +115,8 @@ export default function DexLearningTab({ snapshot, busyKeys, runLearning, notify
         <div className="space-y-3 p-4">
           <dl className="grid grid-cols-3 gap-3 text-[11px]">
             {[
-              ["Trade tertutup (logis)", formatNumber(summary.count, 0), ""],
-              ["Win rate", summary.count > 0 ? `${formatNumber(summary.winRatePct, 1)}%` : "-", ""],
+              ["Trade tertutup (logis)", formatNumber(summary.logicalTrades, 0), ""],
+              ["Win rate", summary.logicalTrades > 0 ? `${formatNumber(summary.winRatePct, 1)}%` : "-", ""],
               ["PnL bersih", formatSignedSol(summary.netPnlSol), pnlTextClass(summary.netPnlSol)],
             ].map(([label, value, cls]) => (
               <div key={label} className="sheet-tint rounded-sm px-2.5 py-2">
@@ -143,22 +132,22 @@ export default function DexLearningTab({ snapshot, busyKeys, runLearning, notify
             AI membaca statistik SQL dari jurnal (bukan menebak), lalu mengusulkan perubahan filter yang tetap dibatasi
             batas keras. Tidak ada yang berubah sampai Anda menekan <strong>Terapkan</strong>, dan setiap versi bisa di-rollback.
           </p>
-          {summary.count >= MIN_TRADES && summary.count < SMALL_SAMPLE && (
+          {summary.logicalTrades >= MIN_TRADES && summary.logicalTrades < SMALL_SAMPLE && (
             <p className="flex items-start gap-1.5 rounded-sm border border-[#9a5b13]/45 bg-[#fdf5e6] px-2.5 py-2 text-[11px] text-[#854d0e]">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" />
-              Sampel masih kecil ({summary.count} trade). Hasil analisis bisa menyesatkan; idealnya ≥ {SMALL_SAMPLE} trade.
+              Sampel masih kecil ({summary.logicalTrades} trade). Hasil analisis bisa menyesatkan; idealnya ≥ {SMALL_SAMPLE} trade.
             </p>
           )}
           <button
             type="button"
             onClick={() => void analyze()}
             disabled={busy}
-            title={summary.count < MIN_TRADES ? `Butuh minimal ${MIN_TRADES} trade tertutup; server menghitung seluruh jurnal.` : undefined}
+            title={summary.logicalTrades < MIN_TRADES ? `Butuh minimal ${MIN_TRADES} trade tertutup; server menghitung seluruh jurnal.` : undefined}
             className={DEX_BTN.primary}
           >
             {busyKeys.has("run_analysis") ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <BrainCircuit className="h-3.5 w-3.5" />}
             Analisis &amp; Usulkan Perbaikan
-            {summary.count < MIN_TRADES && ` (${summary.count}/${MIN_TRADES})`}
+            {summary.logicalTrades < MIN_TRADES && ` (${summary.logicalTrades}/${MIN_TRADES})`}
           </button>
         </div>
       </section>

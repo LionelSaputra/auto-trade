@@ -90,7 +90,7 @@ export default function DexBotPanel({ onOpenSettings }: { onOpenSettings: () => 
   const [handledUntrackedIds, setHandledUntrackedIds] = useState<string[]>(readHandledUntrackedIds);
 
   function markUntrackedHandled(id: string) {
-    const next = [...handledUntrackedIds, id];
+    const next = [...new Set([...handledUntrackedIds, id])].slice(-50);
     setHandledUntrackedIds(next);
     try {
       window.localStorage.setItem(HANDLED_UNTRACKED_KEY, JSON.stringify(next));

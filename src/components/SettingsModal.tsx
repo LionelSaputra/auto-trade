@@ -279,7 +279,7 @@ export default function SettingsModal({
   }, [open, reloadKey]);
 
   useEffect(() => {
-    if (open && initialTab) setSettingsTab(initialTab);
+    if (open) setSettingsTab(initialTab ?? "ai");
   }, [open, initialTab]);
 
   // Close on Escape key

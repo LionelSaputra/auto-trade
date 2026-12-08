@@ -11,10 +11,11 @@ import type { AiSettingsPublic, AiSettingsUpdateInput } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 export const runtime = "nodejs";
+const NO_STORE = { "Cache-Control": "no-store" } as const;
 
 export async function GET(): Promise<NextResponse> {
   const settings: AiSettingsPublic = getPublicAiSettings();
-  return NextResponse.json(settings, { status: 200 });
+  return NextResponse.json(settings, { status: 200, headers: NO_STORE });
 }
 
 export async function POST(request: Request): Promise<NextResponse> {
@@ -24,7 +25,7 @@ export async function POST(request: Request): Promise<NextResponse> {
   if (!parsed.ok) {
     return NextResponse.json(
       { error: parsed.error },
-      { status: parsed.status }
+      { status: parsed.status, headers: NO_STORE }
     );
   }
 
@@ -33,19 +34,19 @@ export async function POST(request: Request): Promise<NextResponse> {
     const keys = Object.keys(parsed.data);
     if (keys.length === 1 && keys[0] === "dex") {
       saveDexSettings(parsed.data.dex as DexSettingsUpdateInput);
-      return NextResponse.json(getPublicAiSettings(), { status: 200 });
+      return NextResponse.json(getPublicAiSettings(), { status: 200, headers: NO_STORE });
     }
     const saved: AiSettingsPublic = saveAiSettings(
       parsed.data as AiSettingsUpdateInput
     );
-    return NextResponse.json(saved, { status: 200 });
+    return NextResponse.json(saved, { status: 200, headers: NO_STORE });
   } catch (err) {
     if (err instanceof SettingsValidationError) {
-      return NextResponse.json({ error: err.message }, { status: 400 });
+      return NextResponse.json({ error: err.message }, { status: 400, headers: NO_STORE });
     }
     return NextResponse.json(
       { error: "Gagal menyimpan pengaturan AI lokal." },
-      { status: 500 }
+      { status: 500, headers: NO_STORE }
     );
   }
 }

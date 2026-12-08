@@ -137,6 +137,20 @@ function toOptionalFiniteNumber(value: unknown): number | undefined {
   return undefined;
 }
 
+function parseSafeHttpUrl(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:" || parsed.protocol === "http:"
+      ? trimmed
+      : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function isDecimalIntString(value: unknown): value is string {
   return typeof value === "string" && /^\d+$/.test(value);
 }
@@ -418,8 +432,7 @@ function parseDexScreenerPair(
     typeof raw.dexId === "string" && raw.dexId.trim()
       ? raw.dexId.trim()
       : "unknown";
-  const url =
-    typeof raw.url === "string" && raw.url.trim() ? raw.url.trim() : undefined;
+  const url = parseSafeHttpUrl(raw.url);
   const quoteToken = isRecord(raw.quoteToken) ? raw.quoteToken : null;
   const quoteTokenAddress =
     typeof quoteToken?.address === "string" ? quoteToken.address.trim() : "";

@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "dev": "node --use-system-ca ./node_modules/next/dist/bin/next dev",
+    "dev": "node --use-system-ca ./node_modules/next/dist/bin/next dev -H 127.0.0.1",
     "build": "node --use-system-ca ./node_modules/next/dist/bin/next build",
     "start": "node --use-system-ca ./node_modules/next/dist/bin/next start -H 127.0.0.1",
     "test": "node scripts/run-tests.mjs",

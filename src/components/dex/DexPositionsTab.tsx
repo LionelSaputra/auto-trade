@@ -3,7 +3,8 @@
 import { useState } from "react";
 import { ExternalLink, Flame, Loader2, RefreshCw, RotateCcw, ShieldCheck, Skull } from "lucide-react";
 import { formatDateTimeId, formatNumber, formatPct } from "@/lib/format";
-import type { DexClosedTrade, DexMode, DexPosition, DexPositionStatus } from "@/lib/dex/types";
+import { computeRemainingEntrySol } from "@/lib/dex/riskAndExit";
+import type { DexMode, DexPosition, DexPositionStatus } from "@/lib/dex/types";
 import {
   DEX_BTN,
   type DexSubTabProps,
@@ -13,6 +14,7 @@ import {
   pnlTextClass,
   shortAddress,
   solscanUrl,
+  summarizeClosedTrades,
   WORKER_REQUIRED_TITLE,
 } from "./dexClient";
 
@@ -29,10 +31,11 @@ function isParked(p: DexPosition): boolean {
   return p.status === "EXIT_FAILED" || p.status === "UNSELLABLE";
 }
 
-/** Unrealized SOL PnL derived from the worker's own sell-quote PnL % (null when not derivable). */
+/** Unrealized SOL PnL against the exact BigInt remaining entry cost (works cleanly even at -100%). */
 function unrealizedPnlSol(p: DexPosition): number | null {
-  const factor = 1 + p.unrealizedPnlPct / 100;
-  return Number.isFinite(factor) && factor > 0 ? p.currentValueSol - p.currentValueSol / factor : null;
+  return Number.isFinite(p.currentValueSol)
+    ? p.currentValueSol - computeRemainingEntrySol(p)
+    : null;
 }
 
 function ModeBadge({ mode }: { mode: DexMode }) {
@@ -85,13 +88,6 @@ function ExitProgress({ p, partialTp, tp1Pct, takeProfitPct, trailingEnabled }: 
   );
 }
 
-/** Entry cost of the tokens still held, so it matches the value/PnL columns after a partial TP. */
-function remainingEntrySol(p: DexPosition): number {
-  const initial = Number(p.initialTokenAmount);
-  const remaining = Number(p.remainingTokenAmount);
-  return initial > 0 && Number.isFinite(remaining) ? p.entrySol * (remaining / initial) : p.entrySol;
-}
-
 function TxLink({ sig, mode }: { sig: string | null; mode: DexMode }) {
   if (!sig) return <span className="text-[#5c584e]">-</span>;
   if (mode !== "live") return <span className="font-mono text-[#5c584e]">{shortAddress(sig)}</span>;
@@ -107,28 +103,6 @@ function TxLink({ sig, mode }: { sig: string | null; mode: DexMode }) {
   );
 }
 
-function journalStats(trades: DexClosedTrade[]) {
-  // Partial TP slices belong to one logical trade: group by position.
-  const byPosition = new Map<string, number>();
-  let fees = 0;
-  let rent = 0;
-  for (const t of trades) {
-    byPosition.set(t.positionId, (byPosition.get(t.positionId) ?? 0) + t.realizedPnlSol);
-    fees += t.feesSol;
-    rent += t.rentRecoveredSol;
-  }
-  const totals = [...byPosition.values()];
-  const wins = totals.filter((v) => v > 0).length;
-  return {
-    logicalTrades: totals.length,
-    wins,
-    winRatePct: totals.length > 0 ? (wins / totals.length) * 100 : 0,
-    netPnlSol: totals.reduce((sum, v) => sum + v, 0),
-    fees,
-    rent,
-  };
-}
-
 export default function DexPositionsTab({ snapshot, workerOnline, busyKeys, runControl, notify }: DexSubTabProps) {
   const [journalMode, setJournalMode] = useState<DexMode | "all">("all");
   const { config, positions, solUsdPrice } = snapshot;
@@ -136,7 +110,7 @@ export default function DexPositionsTab({ snapshot, workerOnline, busyKeys, runC
   const livePositions = positions.filter((p) => p.mode === "live");
   const paperPositions = positions.filter((p) => p.mode === "paper");
   const trades = journalMode === "all" ? snapshot.closedTrades : snapshot.closedTrades.filter((t) => t.mode === journalMode);
-  const stats = journalStats(trades);
+  const stats = summarizeClosedTrades(trades);
 
   async function panicSell(p: DexPosition) {
     const money = p.mode === "live" ? " dengan uang asli (slippage darurat)" : "";
@@ -241,7 +215,7 @@ export default function DexPositionsTab({ snapshot, workerOnline, busyKeys, runC
                   };
                   // Locks only this position; the server's exit lock serializes sells on it.
                   const rowBusy = busyKeys.has(keys.panic) || busyKeys.has(keys.retry) || busyKeys.has(keys.rug);
-                  const entryNow = remainingEntrySol(p);
+                  const entryNow = computeRemainingEntrySol(p);
                   return (
                     <tr key={p.id} className="border-t border-[#e5dcc8] align-top">
                       <td className="px-2 py-2 space-y-1">

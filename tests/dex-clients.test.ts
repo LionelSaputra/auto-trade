@@ -1001,5 +1001,31 @@ describe("DEX External API Clients", () => {
         ),
       /SPL Token/i
     );
+
+    // DexScreener pair.url drops non-http(s) schemes (e.g. javascript:) while preserving https:
+    const safePairs = await fetchDexScreenerPairsBatch(["MintSafeUrl", "MintBadUrl"], async () =>
+      jsonResponse([
+        {
+          chainId: "solana",
+          dexId: "raydium",
+          url: "https://dexscreener.com/solana/pair-safe",
+          pairAddress: "PairSafe",
+          baseToken: { address: "MintSafeUrl", symbol: "SAFE", name: "Safe" },
+          priceUsd: "0.01",
+          liquidity: { usd: 50_000 },
+        },
+        {
+          chainId: "solana",
+          dexId: "raydium",
+          url: "javascript:alert(1)",
+          pairAddress: "PairBad",
+          baseToken: { address: "MintBadUrl", symbol: "BAD", name: "Bad" },
+          priceUsd: "0.01",
+          liquidity: { usd: 50_000 },
+        },
+      ])
+    );
+    assert.equal(safePairs.get("MintSafeUrl")?.url, "https://dexscreener.com/solana/pair-safe");
+    assert.equal(safePairs.get("MintBadUrl")?.url, undefined);
   });
 });

@@ -142,7 +142,7 @@ function readPath(config: DexConfig, id: string): unknown {
   return b === undefined ? top : (top as Record<string, unknown>)[b];
 }
 
-function toDraft(config: DexConfig): Draft {
+export function toDraft(config: DexConfig): Draft {
   const nums: Record<string, string> = {};
   for (const field of ALL_NUM_FIELDS) {
     nums[fieldId(field)] = String(clean((readPath(config, fieldId(field)) as number) * (field.scale ?? 1)));
@@ -153,7 +153,7 @@ function toDraft(config: DexConfig): Draft {
 }
 
 /** Only fields the user changed relative to `base` are sent, so the server merges them onto its latest config. */
-function buildPatch(base: DexConfig, draft: Draft): { patch: Record<string, unknown>; error?: string } {
+export function buildPatch(base: DexConfig, draft: Draft): { patch: Record<string, unknown>; error?: string } {
   const patch: Record<string, unknown> = {};
   const set = (id: string, value: unknown) => {
     const [a, b] = id.split(".");

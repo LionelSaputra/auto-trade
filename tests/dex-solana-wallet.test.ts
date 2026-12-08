@@ -19,6 +19,7 @@ import {
   buildSignedCloseAtaTransaction,
   canSafelyCloseAta,
   fetchWalletEmptyClosableAtas,
+  fetchWalletSolBalance,
   loadBurnerKeypairFromEnv,
   parseConfirmedSwapBalances,
   reconcileLivePositionsOnChain,
@@ -1233,5 +1234,30 @@ describe("reconcileLivePositionsOnChain", () => {
         return true;
       }
     );
+
+    // fetchWalletSolBalance rejects negative lamports and returns rounded SOL on valid response
+    await assert.rejects(
+      () =>
+        fetchWalletSolBalance(
+          `https://mainnet.helius-rpc.com/?api-key=${secretKey}`,
+          wallet,
+          async () =>
+            new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: -5 } }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            })
+        ),
+      /respons tidak valid/i
+    );
+    const sol = await fetchWalletSolBalance(
+      `https://mainnet.helius-rpc.com/?api-key=${secretKey}`,
+      wallet,
+      async () =>
+        new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: 1_250_000_000 } }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        })
+    );
+    assert.equal(sol, 1.25);
   });
 });

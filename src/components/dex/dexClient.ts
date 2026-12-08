@@ -1,5 +1,6 @@
 import { formatNumber } from "@/lib/format";
 import type {
+  DexClosedTrade,
   DexDashboardSnapshot,
   DexMode,
   DexScanStage,
@@ -229,4 +230,33 @@ export function pnlTextClass(value: number | null | undefined): string {
     return "text-[#5c584e]";
   }
   return value > 0 ? "text-[#157347]" : "text-[#b91c1c]";
+}
+
+/** Groups partial-TP slices by positionId so UI tabs share one logical-trade summary. */
+export function summarizeClosedTrades(trades: DexClosedTrade[]): {
+  logicalTrades: number;
+  wins: number;
+  winRatePct: number;
+  netPnlSol: number;
+  fees: number;
+  rent: number;
+} {
+  const byPosition = new Map<string, number>();
+  let fees = 0;
+  let rent = 0;
+  for (const t of trades) {
+    byPosition.set(t.positionId, (byPosition.get(t.positionId) ?? 0) + t.realizedPnlSol);
+    fees += t.feesSol;
+    rent += t.rentRecoveredSol;
+  }
+  const totals = [...byPosition.values()];
+  const wins = totals.filter((v) => v > 0).length;
+  return {
+    logicalTrades: totals.length,
+    wins,
+    winRatePct: totals.length > 0 ? (wins / totals.length) * 100 : 0,
+    netPnlSol: totals.reduce((sum, v) => sum + v, 0),
+    fees,
+    rent,
+  };
 }

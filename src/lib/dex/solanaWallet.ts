@@ -216,16 +216,17 @@ export async function fetchWalletSolBalance(
     throw new Error(`RPC getBalance (${label}) gagal dihubungi atau timeout.`);
   }
   if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined);
     throw new Error(`RPC getBalance (${label}) gagal (HTTP ${res.status}).`);
   }
   const payload = (await res.json().catch(() => null)) as {
     result?: { value?: unknown };
   } | null;
   const lamports = payload?.result?.value;
-  if (typeof lamports !== "number" || !Number.isFinite(lamports)) {
+  if (typeof lamports !== "number" || !Number.isFinite(lamports) || lamports < 0) {
     throw new Error(`RPC getBalance (${label}) mengembalikan respons tidak valid.`);
   }
-  return lamports / LAMPORTS_PER_SOL;
+  return Math.round((lamports / LAMPORTS_PER_SOL) * 1e9) / 1e9;
 }
 
 function parsePublicKeyStrict(value: string, label: string): PublicKey {

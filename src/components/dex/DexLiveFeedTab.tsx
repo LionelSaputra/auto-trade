@@ -144,17 +144,19 @@ export default function DexLiveFeedTab({ snapshot, workerOnline, busyKeys, runCo
   const [stageFilter, setStageFilter] = useState<DexScanStage | "ALL">("ALL");
   const [expandedId, setExpandedId] = useState<string | null>(null);
 
+  const effectiveNow = Math.max(now, Date.parse(snapshot.updatedAt) || 0);
+  const hasRawPending = snapshot.pendingApprovals.some((a) => a.status === "PENDING");
   const pending = snapshot.pendingApprovals.filter(
-    (a) => a.status === "PENDING" && Date.parse(a.expiresAt) > now
+    (a) => a.status === "PENDING" && Date.parse(a.expiresAt) > effectiveNow
   );
-  const hasPending = pending.length > 0;
 
-  // Countdown ticks only while approvals are waiting.
+  // Countdown ticks only while approvals are waiting; refresh immediately when approvals arrive.
   useEffect(() => {
-    if (!hasPending) return;
+    if (!hasRawPending) return;
+    setNow(Date.now());
     const timer = setInterval(() => setNow(Date.now()), 1_000);
     return () => clearInterval(timer);
-  }, [hasPending]);
+  }, [hasRawPending, snapshot.pendingApprovals.length]);
 
   const { config } = snapshot;
   const events = snapshot.recentScanEvents;
@@ -179,7 +181,7 @@ export default function DexLiveFeedTab({ snapshot, workerOnline, busyKeys, runCo
         ) : (
           <div className="grid grid-cols-1 gap-3 p-4 xl:grid-cols-2">
             {pending.map((a) => {
-              const secondsLeft = Math.max(0, Math.ceil((Date.parse(a.expiresAt) - now) / 1_000));
+              const secondsLeft = Math.max(0, Math.ceil((Date.parse(a.expiresAt) - effectiveNow) / 1_000));
               const ttl = Math.max(1, config.risk.approvalTtlSec);
               const m = a.metrics;
               const mob = a.safety.mobula;
@@ -204,7 +206,7 @@ export default function DexLiveFeedTab({ snapshot, workerOnline, busyKeys, runCo
                         >
                           {shortAddress(a.mint)} <ExternalLink className="h-3 w-3" />
                         </a>
-                        {m.url && (
+                        {m.url && /^https?:\/\//i.test(m.url) && (
                           <a href={m.url} target="_blank" rel="noopener noreferrer" className="text-[#9a5b13] hover:underline">
                             DexScreener
                           </a>
@@ -233,7 +235,7 @@ export default function DexLiveFeedTab({ snapshot, workerOnline, busyKeys, runCo
                       ["Market cap", usd(m.marketCapUsd)],
                       ["Volume 5m", usd(m.volume5mUsd)],
                       ["Buy ratio 5m", pct(buyRatio, 0)],
-                      ["Umur pair", tokenAgeLabel(m, now)],
+                      ["Umur pair", tokenAgeLabel(m, effectiveNow)],
                       ["Naik 1j", pct(m.priceChange1hPct)],
                       ["Holder", mob?.holdersCount != null ? formatNumber(mob.holdersCount, 0) : "-"],
                     ].map(([label, value]) => (
