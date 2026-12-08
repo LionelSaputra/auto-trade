@@ -17,6 +17,8 @@ export interface DexNotificationEvent {
   kind: DexNotificationKind;
   title: string;
   lines: string[];
+  appTag?: string;
+  badgeLabel?: string;
 }
 
 export interface DexNotificationResult {
@@ -55,8 +57,11 @@ function formatNotificationText(
   event: DexNotificationEvent,
   maxLength: number
 ): string {
-  const badge = KIND_LABELS[event.kind] ?? event.kind;
-  const header = `[LiTrade DEX] [${badge}] ${String(event.title ?? "").trim()}`.trim();
+  const tag = String(event.appTag ?? "LiTrade DEX").trim() || "LiTrade DEX";
+  const badge =
+    String(event.badgeLabel ?? KIND_LABELS[event.kind] ?? event.kind).trim() ||
+    event.kind;
+  const header = `[${tag}] [${badge}] ${String(event.title ?? "").trim()}`.trim();
   const bodyLines = Array.isArray(event.lines)
     ? event.lines
         .map((line) => String(line ?? "").trim())

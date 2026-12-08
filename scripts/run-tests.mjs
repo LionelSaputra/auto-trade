@@ -9,8 +9,15 @@ const dexTests = fs
   .filter((name) => /^dex-.*\.test\.ts$/.test(name))
   .sort()
   .map((name) => path.posix.join("tests", name));
+const stockTests = fs
+  .readdirSync(testsDir)
+  .filter((name) => /^stock-.*\.test\.ts$/.test(name))
+  .sort()
+  .map((name) => path.posix.join("tests", name));
 
-const files = dexOnly ? dexTests : ["tests/core.test.ts", ...dexTests];
+const files = dexOnly
+  ? dexTests
+  : ["tests/core.test.ts", ...dexTests, ...stockTests];
 if (files.length === 0) {
   console.error("No test files matched.");
   process.exit(1);

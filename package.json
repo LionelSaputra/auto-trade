@@ -9,8 +9,11 @@
     "test": "node scripts/run-tests.mjs",
     "test:dex": "node scripts/run-tests.mjs --dex-only",
     "dex:worker": "node --use-system-ca --env-file-if-exists=.env.local ./node_modules/tsx/dist/cli.mjs src/dex-worker/index.ts",
+    "stock:worker": "node --use-system-ca --env-file-if-exists=.env.local ./node_modules/tsx/dist/cli.mjs src/stock-worker/index.ts",
     "dev:dex": "node scripts/run-with-dex.mjs dev",
-    "start:dex": "node scripts/run-with-dex.mjs start"
+    "start:dex": "node scripts/run-with-dex.mjs start",
+    "dev:stock": "node scripts/run-with-dex.mjs dev --stock-only",
+    "start:stock": "node scripts/run-with-dex.mjs start --stock-only"
   },
   "dependencies": {
     "@solana/web3.js": "^1.99.0",

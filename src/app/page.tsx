@@ -69,8 +69,9 @@ import ScreenerPanel from "@/components/ScreenerPanel";
 import PaperPortfolioPanel from "@/components/PaperPortfolioPanel";
 import SettingsModal from "@/components/SettingsModal";
 import DexBotPanel from "@/components/dex/DexBotPanel";
+import StockAutoTestPanel from "@/components/StockAutoTestPanel";
 
-type ActiveTab = "analyze" | "screener" | "portfolio" | "dex";
+type ActiveTab = "analyze" | "screener" | "portfolio" | "stock_bot" | "dex";
 type AnalyzeSubTab = "overview" | "ai" | "fundamentals" | "execute";
 
 const WATCHLIST_BATCH_LIMIT = 15;
@@ -896,6 +897,19 @@ export default function HomePage() {
 
             <button
               type="button"
+              onClick={() => setActiveTab("stock_bot")}
+              className={`inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-bold transition cursor-pointer ${
+                activeTab === "stock_bot"
+                  ? "bg-[#1f3b32] text-white border border-[#d97706]"
+                  : "text-[#c7c0ae] hover:text-white border border-transparent"
+              }`}
+            >
+              <Cpu className="h-3.5 w-3.5" />
+              <span>Auto-Test IDX</span>
+            </button>
+
+            <button
+              type="button"
               onClick={() => setActiveTab("dex")}
               className={`inline-flex items-center gap-1.5 rounded px-3 py-1.5 text-xs font-bold transition cursor-pointer ${
                 activeTab === "dex"
@@ -952,6 +966,14 @@ export default function HomePage() {
 
         {activeTab === "dex" ? (
           <DexBotPanel onOpenSettings={() => setSettingsOpen(true)} />
+        ) : activeTab === "stock_bot" ? (
+          <StockAutoTestPanel
+            onOpenSettings={() => setSettingsOpen(true)}
+            onInspectSymbol={(sym) => {
+              setSelectedSymbol(sym);
+              setActiveTab("analyze");
+            }}
+          />
         ) : activeTab === "analyze" ? (
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
             {/* Left Sidebar: Watchlist */}

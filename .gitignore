@@ -41,6 +41,12 @@ yarn-error.log*
 .litrade.dex.db-shm
 .litrade.dex-worker.lock
 
+# IDX stock auto-test local runtime files
+.litrade.stock.db
+.litrade.stock.db-wal
+.litrade.stock.db-shm
+.litrade.stock-worker.lock
+
 # internal design/planning artifacts
 .claude/
 .impeccable/

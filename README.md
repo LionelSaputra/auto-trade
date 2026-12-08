@@ -23,6 +23,9 @@ Aplikasi web edukasi trading berbasis **Next.js (App Router)**, **TypeScript**, 
 - **AI Analis & Tanya AI (Opsional):**
   - Berjalan 100% gratis tanpa API key menggunakan **Mode Kuantitatif Lokal**.
   - Dapat dihubungkan lewat modal **Pengaturan** ke **Anthropic**, **OpenAI / OpenRouter**, atau **Ollama lokal** untuk opini independen (*Bull vs Bear Case*) dan *chat* berbasis konteks aset.
+- **Auto-Test IDX (Paper Bot Saham Blue-Chip):**
+  - Pengujian otomatis jangka pendek (default 7 hari) pada 18 saham IDX Blue-Chip (`LQ45`) menggunakan *background worker* lokal (`127.0.0.1:3100`) dan SQLite terpisah (`.litrade.stock.db`) tanpa menyentuh Paper Portfolio manual.
+  - Mengikuti jadwal bursa BEI (`Asia/Jakarta` / WIB), *scan* harian `09:15` & `15:30` WIB, monitor SL/TP tiap 10 menit, gerbang **Quant `BUY` + AI Sepakat** (*fail-closed*), aturan 1 lot BEI + *fee* realistis (`0.15%` beli / `0.25%` jual), *Circuit Breaker*, auto-likuidasi akhir periode, perbandingan Alpha vs IHSG (`^JKSE`), serta notifikasi Telegram/Discord.
 - **Solana DEX Trading Bot (Paper & Live Opsional):**
   - Pipeline 6 tahap berbasis worker lokal (`127.0.0.1`) dan SQLite: *trigger* DexScreener + Helius WebSocket, *custom filter*, *fail-closed safety gate* (mint/freeze authority, Token-2022 extensions, holder concentration, Mobula security, simulasi *round-trip* Jupiter), *LLM Second-Opinion Gate* opsional, eksekusi *Paper* atau *Live* (Semi-Auto / Full-Auto) via Jupiter, monitor keluar TP/SL/Trailing/Time-Stop 24/7, serta *Self-Learning* postmortem dengan *1-click rollback*.
 
@@ -47,12 +50,15 @@ Buka `http://localhost:3000` di browser.
 | Perintah | Kegunaan |
 | :--- | :--- |
 | `npm run dev` | Menjalankan server pengembangan Next.js (`--use-system-ca`) |
-| `npm run dev:dex` | Menjalankan Next.js *dev server* bersama *background worker* DEX Bot |
+| `npm run dev:dex` | Menjalankan Next.js *dev server* bersama DEX Worker + Stock IDX Worker |
+| `npm run dev:stock` | Menjalankan Next.js *dev server* bersama Stock IDX Worker saja |
 | `npm run build` | Membangun aplikasi untuk produksi (`--use-system-ca`) |
 | `npm run start` | Menjalankan hasil *build* produksi pada host `127.0.0.1` |
-| `npm run start:dex` | Menjalankan *build* produksi bersama *background worker* DEX Bot |
+| `npm run start:dex` | Menjalankan *build* produksi bersama DEX Worker + Stock IDX Worker |
+| `npm run start:stock` | Menjalankan *build* produksi bersama Stock IDX Worker saja |
 | `npm run dex:worker` | Menjalankan *background worker* DEX Bot saja secara terpisah |
-| `npm test` | Menjalankan seluruh unit test inti + DEX (`node scripts/run-tests.mjs`) |
+| `npm run stock:worker` | Menjalankan *background worker* Auto-Test IDX saja secara terpisah |
+| `npm test` | Menjalankan seluruh unit test inti + DEX + Auto-Test IDX (`node scripts/run-tests.mjs`) |
 | `npm run test:dex` | Menjalankan khusus suite unit test DEX Bot |
 | `npx tsc --noEmit` | Memeriksa tipe TypeScript |
 
