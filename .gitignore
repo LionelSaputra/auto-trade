@@ -44,6 +44,7 @@ yarn-error.log*
 # internal design/planning artifacts
 .claude/
 .impeccable/
+docs/superpowers/
 DESIGN.md
 PRODUCT.md
 
