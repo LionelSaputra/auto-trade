@@ -141,7 +141,7 @@ function isDecimalIntString(value: unknown): value is string {
   return typeof value === "string" && /^\d+$/.test(value);
 }
 
-function sanitizeErrorText(raw: string, secrets: string[] = []): string {
+export function sanitizeErrorText(raw: string, secrets: string[] = []): string {
   let cleaned = raw;
   for (const secret of secrets) {
     const trimmed = secret.trim();
@@ -160,7 +160,7 @@ function sanitizeErrorText(raw: string, secrets: string[] = []): string {
   return cleaned;
 }
 
-function extractUrlSecrets(rawUrl: string): string[] {
+export function extractUrlSecrets(rawUrl: string): string[] {
   const secrets: string[] = [];
   try {
     const parsed = new URL(rawUrl);
@@ -215,15 +215,12 @@ async function fetchWithTimeout(
       await options.limiter.acquire();
     }
 
-    const controller = new AbortController();
-    const timer = setTimeout(() => {
-      controller.abort(new Error(`Timeout setelah ${timeoutMs}ms`));
-    }, timeoutMs);
+    const signal = AbortSignal.timeout(timeoutMs);
 
     try {
       const response = await fetcher(url, {
         ...init,
-        signal: controller.signal,
+        signal,
       });
 
       if (response.status === 429 && attempt < maxRetries) {
@@ -239,8 +236,9 @@ async function fetchWithTimeout(
       return response;
     } catch (err) {
       const isTimeout =
-        controller.signal.aborted ||
-        (err instanceof Error && err.name === "AbortError");
+        signal.aborted ||
+        (err instanceof Error &&
+          (err.name === "TimeoutError" || err.name === "AbortError"));
       const rawMsg =
         err instanceof Error ? err.message : String(err ?? "Unknown fetch error");
       const safeMsg = sanitizeErrorText(rawMsg, secrets);
@@ -248,8 +246,6 @@ async function fetchWithTimeout(
         throw new Error(`Permintaan timeout (${timeoutMs}ms): ${safeMsg}`);
       }
       throw new Error(safeMsg);
-    } finally {
-      clearTimeout(timer);
     }
   }
 

@@ -130,6 +130,8 @@ export interface DexModeState {
   mode: DexMode;
   killSwitchActive: boolean;
   killSwitchReason: string | null;
+  /** ISO timestamp of the latest manual kill-switch or paper-wallet reset; trades at/before this are excluded from today's kill-switch PnL. */
+  killSwitchResetAt?: string | null;
   /** Local calendar day key in YYYY-MM-DD format. */
   dayKey: string;
   startOfDayEquitySol: number;

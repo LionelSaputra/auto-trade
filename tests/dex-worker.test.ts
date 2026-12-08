@@ -8,6 +8,7 @@ import { after, describe, it } from "node:test";
 import { Keypair } from "@solana/web3.js";
 import bs58 from "bs58";
 import {
+  createDefaultRpcClients,
   DexBotEngine,
   type DexEngineClients,
   type SignatureStatusResult,
@@ -1835,5 +1836,115 @@ describe("DEX worker IPC server (loopback HTTP + SSE)", () => {
     } finally {
       await stop();
     }
+  });
+
+  it("resetKillSwitch persists across monitorTick and still trips on a new loss after reset", async () => {
+    const h = createHarness();
+    await h.engine.boot();
+    try {
+      const alerts: string[] = [];
+      h.engine.subscribeSse((msg) => {
+        if (msg.type === "alert" && /Kill-Switch/i.test(msg.payload.title)) {
+          alerts.push(msg.payload.title);
+        }
+      });
+
+      // Lower daily max loss % so a single -0.40 SOL (-4% of 10 SOL) closed trade trips Paper Kill-Switch.
+      const cfg = h.engine.db.getConfig();
+      h.engine.db.saveConfig({
+        ...cfg,
+        risk: { ...cfg.risk, paperMaxDailyLossPct: 3 },
+      });
+
+      const firstMint = newMint();
+      await h.engine.processCandidatePair(makePair(firstMint, h.clock.now), "dexscreener_profile");
+      const [pos1] = h.engine.db.listPositions({ mode: "paper" });
+      assert.ok(pos1);
+      h.market.sellLamportsPerRaw = 0.02; // -80% loss (~ -0.40 SOL on 0.5 SOL entry)
+      h.clock.now += 1_000;
+      await h.engine.monitorTick();
+
+      const dayKey = h.engine.getSnapshot().modeStates.paper.dayKey;
+      assert.equal(h.engine.db.getModeState("paper", dayKey).killSwitchActive, true);
+      assert.equal(alerts.length, 1);
+
+      // Resetting Kill-Switch must NOT re-trip on subsequent monitorTick calls (even at the same timestamp or later).
+      const resetRes = h.engine.resetKillSwitch("paper");
+      assert.equal(resetRes.ok, true);
+      assert.equal(h.engine.db.getModeState("paper", dayKey).killSwitchActive, false);
+      assert.ok(h.engine.db.getModeState("paper", dayKey).killSwitchResetAt);
+
+      await h.engine.monitorTick();
+      h.clock.now += 5_000;
+      await h.engine.monitorTick();
+      assert.equal(h.engine.db.getModeState("paper", dayKey).killSwitchActive, false);
+      assert.equal(alerts.length, 1);
+      assert.equal(h.engine.getSnapshot().dailyPnl.paper.realizedSol, 0);
+
+      // A NEW losing trade closed strictly after the reset timestamp must trip Kill-Switch again.
+      h.market.sellLamportsPerRaw = 0.1;
+      const secondMint = newMint();
+      await h.engine.processCandidatePair(makePair(secondMint, h.clock.now), "dexscreener_profile");
+      assert.equal(h.engine.db.listPositions({ mode: "paper" }).length, 1);
+      h.market.sellLamportsPerRaw = 0.02;
+      h.clock.now += 1_000;
+      await h.engine.monitorTick();
+
+      assert.equal(h.engine.db.getModeState("paper", dayKey).killSwitchActive, true);
+      assert.equal(alerts.length, 2);
+    } finally {
+      await h.engine.shutdown();
+    }
+  });
+
+  it("RPC client scrubs URL secrets from errors and fails closed on malformed getBalance", async () => {
+    const secretUrl = "https://mainnet.helius-rpc.com/?api-key=SUPER_SECRET_HELIUS_999";
+
+    const jsonErrClients = createDefaultRpcClients(async () =>
+      new Response(
+        JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          error: {
+            code: -32000,
+            message: `Upstream rejected ${secretUrl}`,
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } }
+      )
+    );
+    await assert.rejects(
+      () => jsonErrClients.getWalletSolBalance(secretUrl, "WalletPubkey"),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.ok(!err.message.includes("SUPER_SECRET_HELIUS_999"));
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      }
+    );
+
+    const netErrClients = createDefaultRpcClients(async () => {
+      throw new Error(`connect ECONNREFUSED ${secretUrl}`);
+    });
+    await assert.rejects(
+      () => netErrClients.getWalletSolBalance(secretUrl, "WalletPubkey"),
+      (err: unknown) => {
+        assert.ok(err instanceof Error);
+        assert.ok(!err.message.includes("SUPER_SECRET_HELIUS_999"));
+        assert.match(err.message, /\[REDACTED\]/);
+        return true;
+      }
+    );
+
+    const malformedClients = createDefaultRpcClients(async () =>
+      new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { value: null } }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      })
+    );
+    await assert.rejects(
+      () => malformedClients.getWalletSolBalance(secretUrl, "WalletPubkey"),
+      /getBalance tidak valid/i
+    );
   });
 });

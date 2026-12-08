@@ -21,14 +21,21 @@ export interface DexSnapshotRuntime {
 export const UNTRACKED_BUY_MARKER = "TANPA SL/TP";
 const UNTRACKED_BUY_WINDOW_MS = 7 * 86_400_000;
 
-/** Trades closed since local midnight: the daily-PnL input shared by the dashboard and the kill switch. */
+/** Trades closed since local midnight (or strictly after a kill-switch reset today): shared by dashboard and kill switch. */
 export function listTodayClosedTrades(
   db: DexDatabase,
   nowMs: number,
-  mode?: DexMode
+  mode?: DexMode,
+  killSwitchResetAt?: string | null
 ): DexClosedTrade[] {
   const midnight = new Date(nowMs);
   midnight.setHours(0, 0, 0, 0);
+  if (killSwitchResetAt) {
+    const resetMs = Date.parse(killSwitchResetAt);
+    if (Number.isFinite(resetMs) && resetMs >= midnight.getTime()) {
+      return db.listClosedTrades({ mode, afterIso: killSwitchResetAt });
+    }
+  }
   return db.listClosedTrades({ mode, sinceIso: midnight.toISOString() });
 }
 
@@ -43,12 +50,18 @@ export function buildDexSnapshotFromDb(
   const dayKey = getLocalDayKey(new Date(runtime.nowMs));
   const positions = db.listPositions();
   const closedTrades = db.listClosedTrades({ limit: 200 });
-  const todayTrades = listTodayClosedTrades(db, runtime.nowMs);
-  const dailyPnl = (mode: "paper" | "live") =>
+  const paperState = db.getModeState("paper", dayKey);
+  const liveState = db.getModeState("live", dayKey);
+  const dailyPnl = (mode: "paper" | "live", killSwitchResetAt?: string | null) =>
     computeModeDailyPnlSol({
       mode,
       dayKey,
-      closedTradesToday: todayTrades,
+      closedTradesToday: listTodayClosedTrades(
+        db,
+        runtime.nowMs,
+        mode,
+        killSwitchResetAt
+      ),
       openAndParkedPositions: positions,
     });
 
@@ -60,10 +73,13 @@ export function buildDexSnapshotFromDb(
     solUsdPrice: runtime.solUsdPrice,
     config: db.getConfig(),
     modeStates: {
-      paper: db.getModeState("paper", dayKey),
-      live: db.getModeState("live", dayKey),
+      paper: paperState,
+      live: liveState,
     },
-    dailyPnl: { paper: dailyPnl("paper"), live: dailyPnl("live") },
+    dailyPnl: {
+      paper: dailyPnl("paper", paperState.killSwitchResetAt),
+      live: dailyPnl("live", liveState.killSwitchResetAt),
+    },
     walletStatus: runtime.walletStatus,
     positions,
     // Stale rows stay PENDING in the DB until the worker expires them.

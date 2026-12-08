@@ -357,9 +357,16 @@ export function evaluatePreEntryRisk(
         reason: "Ukuran trade SOL Live harus lebih besar dari 0",
       };
     }
-    const gasReserve = Number.isFinite(risk.liveGasReserveSol)
-      ? Math.max(0, risk.liveGasReserveSol)
-      : 0;
+    if (
+      !Number.isFinite(risk.liveGasReserveSol) ||
+      risk.liveGasReserveSol < 0
+    ) {
+      return {
+        allowed: false,
+        reason: "Cadangan gas SOL Live tidak valid",
+      };
+    }
+    const gasReserve = risk.liveGasReserveSol;
     const requiredSol = cleanFloat(risk.liveTradeSizeSol + gasReserve);
     if (cleanFloat(availableSol) < requiredSol) {
       return {
@@ -447,10 +454,22 @@ export function evaluatePositionExit(
     };
   }
 
+  if (!Number.isFinite(currentValueSol) || currentValueSol < 0) {
+    return {
+      action: "HOLD",
+      unrealizedPnlPct: position.unrealizedPnlPct,
+      updatedPeakPnlPct: position.peakPnlPct,
+      updatedLowestPnlPct: position.lowestPnlPct,
+      nextStopLossPct: activeStopLossPct,
+      nextTp1Hit: position.tp1Hit,
+      nextTrailingActive: exitConfig.trailingStopEnabled
+        ? position.trailingActive
+        : false,
+    };
+  }
+
   const remainingEntrySol = computeRemainingEntrySol(position);
-  const safeCurrentValueSol = Number.isFinite(currentValueSol)
-    ? Math.max(0, currentValueSol)
-    : 0;
+  const safeCurrentValueSol = currentValueSol;
 
   const unrealizedPnlPct =
     remainingEntrySol > 0

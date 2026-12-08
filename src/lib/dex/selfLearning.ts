@@ -3,10 +3,13 @@ import {
   getResolvedAiSettings,
   isApiKeyOptional,
   isReasoningModelName,
-  resolveAnthropicMessagesUrl,
-  resolveOpenAiChatUrl,
   type ResolvedAiSettings,
 } from "../aiSettings";
+import {
+  callConfiguredLlm,
+  redactSecrets,
+  stripThinkingBlocks,
+} from "../llmClient";
 import type { DexDatabase } from "./db";
 import {
   clampFilterConfig,
@@ -95,28 +98,6 @@ interface LogicalTrade {
   openedAt: string;
   closedAt: string;
   entrySnapshot: DexEntrySnapshot | null;
-}
-
-interface AnthropicMessagesResponse {
-  stop_reason?: string | null;
-  content?: Array<{
-    type?: string;
-    text?: string;
-  }>;
-}
-
-interface OpenAiChatCompletionsResponse {
-  choices?: Array<{
-    finish_reason?: string | null;
-    message?: {
-      content?:
-        | string
-        | Array<{
-            type?: string;
-            text?: string;
-          }>;
-    };
-  }>;
 }
 
 type LlmCallResult =
@@ -516,23 +497,6 @@ export function computeDeterministicLearningStats(
   };
 }
 
-function stripThinkingBlocks(raw: string): string {
-  return raw
-    .replace(/<think>[\s\S]*?<\/think>/gi, "")
-    .replace(/<think>[\s\S]*$/gi, "")
-    .trim();
-}
-
-function scrubSecret(text: string, secret: string): string {
-  if (!secret) return text;
-  let cleaned = text.split(secret).join("[REDACTED]");
-  const encoded = encodeURIComponent(secret);
-  if (encoded && encoded !== secret) {
-    cleaned = cleaned.split(encoded).join("[REDACTED]");
-  }
-  return cleaned;
-}
-
 function formatSafeLlmError(
   err: unknown,
   settings: ResolvedAiSettings,
@@ -564,22 +528,7 @@ function formatSafeLlmError(
         : "";
     msg = `Gagal terhubung ke layanan AI${hostHint}. Periksa koneksi internet atau konfigurasi Pengaturan AI.`;
   }
-  return scrubSecret(msg, settings.apiKey);
-}
-
-function extractOpenAiText(data: OpenAiChatCompletionsResponse): string {
-  const content = data.choices?.[0]?.message?.content;
-  if (typeof content === "string") {
-    return content.trim();
-  }
-  if (Array.isArray(content)) {
-    return content
-      .filter((part) => typeof part?.text === "string")
-      .map((part) => part.text ?? "")
-      .join("\n")
-      .trim();
-  }
-  return "";
+  return redactSecrets(msg, settings.apiKey ? [settings.apiKey] : []);
 }
 
 async function callSelfLearningLlm(params: {
@@ -590,122 +539,46 @@ async function callSelfLearningLlm(params: {
 }): Promise<LlmCallResult> {
   const { settings, systemPrompt, userPrompt, fetchImpl } = params;
   const maxTokens = isReasoningModelName(settings.model) ? 4096 : 1800;
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), settings.timeoutMs);
 
-  try {
-    let res: Response;
-    if (settings.provider === "openai") {
-      const endpoint = resolveOpenAiChatUrl(settings.baseUrl);
-      const headers: Record<string, string> = {
-        "content-type": "application/json",
-      };
-      if (settings.apiKey) {
-        headers.Authorization = `Bearer ${settings.apiKey}`;
-      }
-      res = await fetchImpl(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          model: settings.model,
-          max_tokens: maxTokens,
-          temperature: 0.2,
-          messages: [
-            { role: "system", content: systemPrompt },
-            { role: "user", content: userPrompt },
-          ],
-        }),
-        signal: controller.signal,
-        cache: "no-store",
-        redirect: "error",
-      });
-    } else {
-      const endpoint = resolveAnthropicMessagesUrl(settings.baseUrl);
-      res = await fetchImpl(endpoint, {
-        method: "POST",
-        headers: {
-          "x-api-key": settings.apiKey,
-          "anthropic-version": "2023-06-01",
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          model: settings.model,
-          max_tokens: maxTokens,
-          temperature: 0.2,
-          system: systemPrompt,
-          messages: [{ role: "user", content: userPrompt }],
-        }),
-        signal: controller.signal,
-        cache: "no-store",
-        redirect: "error",
-      });
-    }
+  const res = await callConfiguredLlm({
+    settings,
+    systemPrompt,
+    messages: [{ role: "user", content: userPrompt }],
+    maxTokens,
+    temperature: 0.2,
+    fetchImpl,
+  });
 
-    if (!res.ok) {
-      await res.body?.cancel().catch(() => {});
-      return {
-        ok: false,
-        error: formatSafeLlmError(null, settings, res.status),
-      };
-    }
-
-    let rawData: unknown;
-    try {
-      rawData = await res.json();
-    } catch (jsonErr) {
-      if (
-        controller.signal.aborted ||
-        (jsonErr instanceof Error && jsonErr.name === "AbortError")
-      ) {
-        return {
-          ok: false,
-          error: formatSafeLlmError(jsonErr, settings, undefined, true),
-        };
-      }
-      return {
-        ok: false,
-        error: "Respons server AI tidak dapat diurai sebagai JSON valid.",
-      };
-    }
-
-    let text = "";
-    let truncated = false;
-    if (settings.provider === "openai") {
-      const data = rawData as OpenAiChatCompletionsResponse;
-      text = stripThinkingBlocks(extractOpenAiText(data));
-      truncated = data.choices?.[0]?.finish_reason === "length";
-    } else {
-      const data = rawData as AnthropicMessagesResponse;
-      text = stripThinkingBlocks(
-        (data.content ?? [])
-          .filter(
-            (block) => block.type === "text" && typeof block.text === "string"
-          )
-          .map((block) => block.text ?? "")
-          .join("\n")
-          .trim()
-      );
-      truncated = data.stop_reason === "max_tokens";
-    }
-
-    if (!text) {
-      return {
-        ok: false,
-        error: truncated
-          ? "Respons AI Self-Learning terpotong sebelum jawaban selesai (batas token)."
-          : "Server AI mengembalikan jawaban kosong.",
-      };
-    }
-
-    return { ok: true, text, truncated };
-  } catch (err) {
+  if (res.ok) {
+    return res;
+  }
+  if (res.kind === "http") {
     return {
       ok: false,
-      error: formatSafeLlmError(err, settings, undefined, controller.signal.aborted),
+      error: formatSafeLlmError(null, settings, res.httpStatus),
     };
-  } finally {
-    clearTimeout(timer);
   }
+  if (res.kind === "timeout") {
+    return {
+      ok: false,
+      error: formatSafeLlmError(null, settings, undefined, true),
+    };
+  }
+  if (res.kind === "empty") {
+    return {
+      ok: false,
+      error: res.truncated
+        ? "Respons AI Self-Learning terpotong sebelum jawaban selesai (batas token)."
+        : "Server AI mengembalikan jawaban kosong.",
+    };
+  }
+  if (res.kind === "invalid_json") {
+    return { ok: false, error: res.error };
+  }
+  return {
+    ok: false,
+    error: formatSafeLlmError(null, settings, undefined, false),
+  };
 }
 
 function sanitizeAllowedFilterDiff(raw: unknown): Partial<DexFilterConfig> {

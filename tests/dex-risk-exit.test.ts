@@ -944,4 +944,64 @@ describe("evaluatePositionExit (24/7 TP/SL State Machine)", () => {
     assert.equal(dustRes.action, "SELL_ALL");
     assert.equal(dustRes.sellAmountRaw, "1");
   });
+
+  it("rejects non-finite or negative liveGasReserveSol and holds on non-finite/negative currentValueSol", () => {
+    const nowMs = Date.parse("2026-12-03T12:00:00.000Z");
+    const nanReserve = evaluatePreEntryRisk({
+      mode: "live",
+      mint: "MintLiveBadReserve",
+      state: makeModeState({ mode: "live" }),
+      risk: { ...DEFAULT_DEX_RISK_CONFIG, liveGasReserveSol: Number.NaN },
+      modePositions: [],
+      lastTradedAtIso: null,
+      availableSol: 5,
+      nowMs,
+    });
+    assert.equal(nanReserve.allowed, false);
+    assert.match(nanReserve.reason ?? "", /cadangan gas/i);
+
+    const negReserve = evaluatePreEntryRisk({
+      mode: "live",
+      mint: "MintLiveNegReserve",
+      state: makeModeState({ mode: "live" }),
+      risk: { ...DEFAULT_DEX_RISK_CONFIG, liveGasReserveSol: -0.05 },
+      modePositions: [],
+      lastTradedAtIso: null,
+      availableSol: 5,
+      nowMs,
+    });
+    assert.equal(negReserve.allowed, false);
+
+    const pos = makePosition({
+      entrySol: 0.5,
+      unrealizedPnlPct: 12.5,
+      peakPnlPct: 20,
+      lowestPnlPct: -4,
+      openedAt,
+    });
+
+    for (const badVal of [Number.NaN, Number.POSITIVE_INFINITY, -0.1]) {
+      const res = evaluatePositionExit({
+        position: pos,
+        currentValueSol: badVal,
+        exitConfig,
+        nowMs: openedMs + 10 * 60_000,
+      });
+      assert.equal(res.action, "HOLD");
+      assert.equal(res.unrealizedPnlPct, 12.5);
+      assert.equal(res.updatedPeakPnlPct, 20);
+      assert.equal(res.updatedLowestPnlPct, -4);
+    }
+
+    // Finite 0 still represents a total collapse (-100%) and triggers HARD_STOP_LOSS.
+    const zeroVal = evaluatePositionExit({
+      position: pos,
+      currentValueSol: 0,
+      exitConfig,
+      nowMs: openedMs + 10 * 60_000,
+    });
+    assert.equal(zeroVal.action, "SELL_ALL");
+    assert.match(zeroVal.reason ?? "", /Hard Stop-Loss/i);
+    assert.equal(zeroVal.unrealizedPnlPct, -100);
+  });
 });

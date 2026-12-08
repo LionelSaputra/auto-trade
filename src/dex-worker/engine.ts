@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import { getResolvedDexSettings } from "../lib/aiSettings";
 import {
+  extractUrlSecrets,
   fetchDexScreenerLatestSolanaMints,
   fetchDexScreenerPairsBatch,
   fetchHeliusMintAndHolders,
@@ -8,6 +9,7 @@ import {
   fetchJupiterSwapTx,
   fetchMobulaTokenSecurity,
   fetchSolUsdPrice,
+  sanitizeErrorText,
   SOL_MINT,
   SPL_TOKEN_PROGRAM_ID,
 } from "../lib/dex/clients";
@@ -229,6 +231,7 @@ async function rpcPost<T>(
     throw new Error("Helius RPC URL belum dikonfigurasi.");
   }
   const safeHost = redactRpcUrl(cleaned);
+  const secrets = extractUrlSecrets(cleaned);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), DEFAULT_RPC_TIMEOUT_MS);
   try {
@@ -255,25 +258,34 @@ async function rpcPost<T>(
       error?: { code?: number; message?: string };
     };
     if (payload.error) {
+      const safeErr = sanitizeErrorText(
+        payload.error.message ?? "gagal",
+        secrets
+      );
       throw new RpcResponseError(
-        `RPC ${method} error (${payload.error.code ?? "unknown"}): ${payload.error.message ?? "gagal"}`
+        `RPC ${method} error (${payload.error.code ?? "unknown"}): ${safeErr}`
       );
     }
     return payload.result as T;
   } catch (err) {
     if (
       controller.signal.aborted ||
-      (err instanceof Error && err.name === "AbortError")
+      (err instanceof Error &&
+        (err.name === "AbortError" || err.name === "TimeoutError"))
     ) {
       throw new Error(`RPC ${method} (${safeHost}) timeout.`);
     }
-    throw err;
+    if (err instanceof RpcResponseError) {
+      throw err;
+    }
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    throw new Error(sanitizeErrorText(rawMsg, secrets));
   } finally {
     clearTimeout(timer);
   }
 }
 
-function createDefaultRpcClients(
+export function createDefaultRpcClients(
   fetchImpl: typeof fetch
 ): Pick<
   DexEngineClients,
@@ -294,8 +306,14 @@ function createDefaultRpcClients(
         [walletPubkey, { commitment: "confirmed" }],
         fetchImpl
       );
-      const lamports = typeof res?.value === "number" ? res.value : 0;
-      return roundSol(lamports / LAMPORTS_PER_SOL);
+      if (
+        typeof res?.value !== "number" ||
+        !Number.isFinite(res.value) ||
+        res.value < 0
+      ) {
+        throw new Error("Respons RPC getBalance tidak valid.");
+      }
+      return roundSol(res.value / LAMPORTS_PER_SOL);
     },
 
     async simulateTransaction(
@@ -3319,7 +3337,12 @@ export class DexBotEngine {
     const config = this.db.getConfig();
     const dayKey = this.todayKey();
     const state = this.db.getModeState(mode, dayKey);
-    const closedTrades = listTodayClosedTrades(this.db, this.now(), mode);
+    const closedTrades = listTodayClosedTrades(
+      this.db,
+      this.now(),
+      mode,
+      state.killSwitchResetAt
+    );
     const positions = this.db.listPositions({ mode });
 
     const pnl = computeModeDailyPnlSol({
@@ -3710,12 +3733,14 @@ export class DexBotEngine {
   resetKillSwitch(mode?: DexMode): DexActionResult {
     const targetMode = mode ?? this.db.getConfig().mode;
     const state = this.db.getModeState(targetMode, this.todayKey());
+    const nowIso = this.nowIso();
     this.db.saveModeState({
       ...state,
       killSwitchActive: false,
       killSwitchReason: null,
+      killSwitchResetAt: nowIso,
       consecutiveLosses: 0,
-      updatedAt: this.nowIso(),
+      updatedAt: nowIso,
     });
     this.broadcastSnapshot();
     return { ok: true };

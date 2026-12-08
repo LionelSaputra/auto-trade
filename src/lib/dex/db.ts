@@ -65,6 +65,7 @@ CREATE TABLE IF NOT EXISTS mode_state (
   mode TEXT PRIMARY KEY CHECK (mode IN ('paper', 'live')),
   kill_switch_active INTEGER NOT NULL DEFAULT 0,
   kill_switch_reason TEXT,
+  kill_switch_reset_at TEXT,
   day_key TEXT NOT NULL,
   start_of_day_equity_sol REAL NOT NULL DEFAULT 0,
   consecutive_losses INTEGER NOT NULL DEFAULT 0,
@@ -295,6 +296,7 @@ export class DexDatabase {
   private readonly filePath: string;
   private readonly isReadonly: boolean;
   private db: DatabaseSync | null = null;
+  private closed = false;
 
   constructor(filePath?: string, options?: DexDatabaseOptions) {
     this.filePath = getDexDbPath(filePath);
@@ -310,18 +312,27 @@ export class DexDatabase {
         readOnly: true,
         timeout: 5000,
       });
-      const tableCheck = roDb
-        .prepare(
-          "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name = 'dex_config'"
-        )
-        .get();
-      if (asNumber(tableCheck?.cnt, 0) === 0) {
-        roDb.close();
-        this.db = null;
+      try {
+        const tableCheck = roDb
+          .prepare(
+            "SELECT COUNT(*) AS cnt FROM sqlite_master WHERE type = 'table' AND name = 'dex_config'"
+          )
+          .get();
+        if (asNumber(tableCheck?.cnt, 0) === 0) {
+          roDb.close();
+          this.db = null;
+          return;
+        }
+        this.db = roDb;
         return;
+      } catch (err) {
+        try {
+          roDb.close();
+        } catch {
+          // Ignore close error while unwinding failed readonly open
+        }
+        throw err;
       }
-      this.db = roDb;
-      return;
     }
 
     if (this.filePath !== ":memory:") {
@@ -329,14 +340,36 @@ export class DexDatabase {
     }
 
     const rwDb = new DatabaseSync(this.filePath, { timeout: 5000 });
-    this.db = rwDb;
-    rwDb.exec("PRAGMA journal_mode = WAL;");
-    rwDb.exec("PRAGMA busy_timeout = 5000;");
-    rwDb.exec(SCHEMA_SQL);
-    this.seedInitialState(rwDb);
+    try {
+      this.db = rwDb;
+      rwDb.exec("PRAGMA journal_mode = WAL;");
+      rwDb.exec("PRAGMA busy_timeout = 5000;");
+      rwDb.exec(SCHEMA_SQL);
+      this.migrateSchema(rwDb);
+      this.seedInitialState(rwDb);
+    } catch (err) {
+      this.db = null;
+      try {
+        rwDb.close();
+      } catch {
+        // Ignore close error while unwinding failed writable open
+      }
+      throw err;
+    }
+  }
+
+  private migrateSchema(db: DatabaseSync): void {
+    const modeStateCols = db.prepare("PRAGMA table_info(mode_state)").all();
+    const hasResetCol = modeStateCols.some(
+      (col) => asString(col.name) === "kill_switch_reset_at"
+    );
+    if (!hasResetCol) {
+      db.exec("ALTER TABLE mode_state ADD COLUMN kill_switch_reset_at TEXT;");
+    }
   }
 
   close(): void {
+    this.closed = true;
     if (this.db && this.db.isOpen) {
       this.db.close();
     }
@@ -351,13 +384,16 @@ export class DexDatabase {
     if (this.isReadonly) {
       throw new Error("DexDatabase dibuka dalam mode read-only");
     }
-    if (!this.db || !this.db.isOpen) {
+    if (this.closed || !this.db || !this.db.isOpen) {
       throw new Error("Koneksi DexDatabase sudah ditutup");
     }
     return this.db;
   }
 
   private getReadableDb(): DatabaseSync | null {
+    if (this.closed) {
+      throw new Error("Koneksi DexDatabase sudah ditutup");
+    }
     if (!this.db || !this.db.isOpen) {
       return null;
     }
@@ -582,6 +618,7 @@ export class DexDatabase {
         mode,
         killSwitchActive: false,
         killSwitchReason: null,
+        killSwitchResetAt: null,
         dayKey: todayKey,
         startOfDayEquitySol:
           mode === "paper" ? createDefaultDexConfig().paperInitialBalanceSol : 0,
@@ -609,6 +646,7 @@ export class DexDatabase {
       mode,
       killSwitchActive: false,
       killSwitchReason: null,
+      killSwitchResetAt: null,
       dayKey: todayKey,
       startOfDayEquitySol,
       consecutiveLosses: 0,
@@ -628,12 +666,13 @@ export class DexDatabase {
 
     db.prepare(
       `INSERT INTO mode_state (
-        mode, kill_switch_active, kill_switch_reason, day_key,
+        mode, kill_switch_active, kill_switch_reason, kill_switch_reset_at, day_key,
         start_of_day_equity_sol, consecutive_losses, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(mode) DO UPDATE SET
         kill_switch_active = excluded.kill_switch_active,
         kill_switch_reason = excluded.kill_switch_reason,
+        kill_switch_reset_at = excluded.kill_switch_reset_at,
         day_key = excluded.day_key,
         start_of_day_equity_sol = excluded.start_of_day_equity_sol,
         consecutive_losses = excluded.consecutive_losses,
@@ -642,6 +681,7 @@ export class DexDatabase {
       state.mode,
       state.killSwitchActive ? 1 : 0,
       state.killSwitchReason ?? null,
+      state.killSwitchResetAt ?? null,
       state.dayKey,
       state.startOfDayEquitySol,
       state.consecutiveLosses,
@@ -654,6 +694,7 @@ export class DexDatabase {
       mode: asString(row.mode) === "live" ? "live" : "paper",
       killSwitchActive: asBoolean(row.kill_switch_active),
       killSwitchReason: asNullableString(row.kill_switch_reason),
+      killSwitchResetAt: asNullableString(row.kill_switch_reset_at),
       dayKey: asString(row.day_key),
       startOfDayEquitySol: asNumber(row.start_of_day_equity_sol, 0),
       consecutiveLosses: asNumber(row.consecutive_losses, 0),
@@ -1287,6 +1328,8 @@ export class DexDatabase {
     limit?: number;
     /** Only trades with closed_at >= this ISO timestamp (index range scan). */
     sinceIso?: string;
+    /** Only trades with closed_at > this ISO timestamp (strict cutoff, e.g. post kill-switch reset). */
+    afterIso?: string;
   }): DexClosedTrade[] {
     const db = this.getReadableDb();
     if (!db) {
@@ -1304,6 +1347,10 @@ export class DexDatabase {
     if (filter?.sinceIso) {
       clauses.push("closed_at >= ?");
       params.push(normalizeIsoTimestamp(filter.sinceIso));
+    }
+    if (filter?.afterIso) {
+      clauses.push("closed_at > ?");
+      params.push(normalizeIsoTimestamp(filter.afterIso));
     }
     if (clauses.length > 0) {
       sql += ` WHERE ${clauses.join(" AND ")}`;

@@ -4,13 +4,12 @@ import {
   extractBaseUrlOrigin,
   getResolvedAiSettings,
   isApiKeyOptional,
-  resolveAnthropicMessagesUrl,
-  resolveOpenAiChatUrl,
   validateBaseUrl,
   validateModel,
   validateProvider,
   type ResolvedAiSettings,
 } from "./aiSettings";
+import { callConfiguredLlm, stripThinkingBlocks } from "./llmClient";
 import { resolvePlaybook } from "./tradingSkills";
 import type {
   AiAnalystOpinion,
@@ -42,28 +41,6 @@ export class InvalidChatRequestError extends Error {
   }
 }
 
-interface AnthropicMessagesResponse {
-  stop_reason?: string | null;
-  content?: Array<{
-    type?: string;
-    text?: string;
-  }>;
-}
-
-interface OpenAiChatCompletionsResponse {
-  choices?: Array<{
-    finish_reason?: string | null;
-    message?: {
-      content?:
-        | string
-        | Array<{
-            type?: string;
-            text?: string;
-          }>;
-    };
-  }>;
-}
-
 type LlmCallResult =
   | { ok: true; text: string; truncated: boolean }
   | { ok: false; error: string; truncated?: boolean; timedOut?: boolean };
@@ -90,13 +67,6 @@ function pruneCacheIfNeeded<T extends { expiresAt: number }>(
       cache.delete(oldestKey);
     }
   }
-}
-
-function stripThinkingBlocks(raw: string): string {
-  return raw
-    .replace(/<think>[\s\S]*?<\/think>/gi, "")
-    .replace(/<think>[\s\S]*$/gi, "")
-    .trim();
 }
 
 export function getLlmStatus(filePath?: string): LlmStatusResponse {
@@ -150,21 +120,6 @@ function formatSafeAiError(
   return `Gagal terhubung ke layanan AI${hostHint}. Periksa koneksi internet atau Base URL di Pengaturan AI.`;
 }
 
-function extractOpenAiText(data: OpenAiChatCompletionsResponse): string {
-  const content = data.choices?.[0]?.message?.content;
-  if (typeof content === "string") {
-    return content.trim();
-  }
-  if (Array.isArray(content)) {
-    return content
-      .filter((part) => typeof part?.text === "string")
-      .map((part) => part.text ?? "")
-      .join("\n")
-      .trim();
-  }
-  return "";
-}
-
 async function callLlm(params: {
   settings: ResolvedAiSettings;
   systemPrompt: string;
@@ -175,120 +130,62 @@ async function callLlm(params: {
   const { settings, systemPrompt, messages, maxTokens, temperature = 0.2 } =
     params;
 
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), settings.timeoutMs);
+  const res = await callConfiguredLlm({
+    settings,
+    systemPrompt,
+    messages,
+    maxTokens,
+    temperature,
+  });
 
-  try {
-    let res: Response;
+  if (res.ok) {
+    return res;
+  }
 
-    if (settings.provider === "openai") {
-      const endpoint = resolveOpenAiChatUrl(settings.baseUrl);
-      const headers: Record<string, string> = {
-        "content-type": "application/json",
-      };
-      if (settings.apiKey) {
-        headers.Authorization = `Bearer ${settings.apiKey}`;
-      }
-      res = await fetch(endpoint, {
-        method: "POST",
-        headers,
-        body: JSON.stringify({
-          model: settings.model,
-          max_tokens: maxTokens,
-          temperature,
-          messages: [
-            { role: "system", content: systemPrompt },
-            ...messages,
-          ],
-        }),
-        signal: controller.signal,
-        cache: "no-store",
-        redirect: "error",
-      });
-    } else {
-      const endpoint = resolveAnthropicMessagesUrl(settings.baseUrl);
-      res = await fetch(endpoint, {
-        method: "POST",
-        headers: {
-          "x-api-key": settings.apiKey,
-          "anthropic-version": "2023-06-01",
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({
-          model: settings.model,
-          max_tokens: maxTokens,
-          temperature,
-          system: systemPrompt,
-          messages,
-        }),
-        signal: controller.signal,
-        cache: "no-store",
-        redirect: "error",
-      });
-    }
-
-    if (!res.ok) {
-      return {
-        ok: false,
-        error: formatSafeAiError(null, res.status, settings.baseUrlHost),
-      };
-    }
-
-    let rawData: unknown;
-    try {
-      rawData = await res.json();
-    } catch {
-      return {
-        ok: false,
-        error: "Respons server AI tidak dapat diurai sebagai JSON valid.",
-      };
-    }
-
-    let text = "";
-    let truncated = false;
-    if (settings.provider === "openai") {
-      const data = rawData as OpenAiChatCompletionsResponse;
-      text = stripThinkingBlocks(extractOpenAiText(data));
-      truncated = data.choices?.[0]?.finish_reason === "length";
-    } else {
-      const data = rawData as AnthropicMessagesResponse;
-      text = stripThinkingBlocks(
-        (data.content ?? [])
-          .filter((block) => block.type === "text" && typeof block.text === "string")
-          .map((block) => block.text ?? "")
-          .join("\n")
-          .trim()
-      );
-      truncated = data.stop_reason === "max_tokens";
-    }
-
-    if (!text) {
-      return {
-        ok: false,
-        truncated,
-        error: truncated
-          ? "Respons AI terpotong sebelum jawaban selesai (batas token). Coba lagi atau gunakan model yang lebih ringkas."
-          : "Server AI mengembalikan jawaban kosong.",
-      };
-    }
-
-    return { ok: true, text, truncated };
-  } catch (err) {
-    const isAbort = err instanceof Error && err.name === "AbortError";
+  if (res.kind === "http") {
     return {
       ok: false,
-      timedOut: isAbort,
+      error: formatSafeAiError(null, res.httpStatus, settings.baseUrlHost),
+    };
+  }
+  if (res.kind === "timeout") {
+    const abortErr = new Error("timeout");
+    abortErr.name = "AbortError";
+    return {
+      ok: false,
+      timedOut: true,
       error: formatSafeAiError(
-        err,
+        abortErr,
         undefined,
         settings.baseUrlHost,
         settings.timeoutMs,
         settings.model
       ),
     };
-  } finally {
-    clearTimeout(timer);
   }
+  if (res.kind === "empty") {
+    return {
+      ok: false,
+      truncated: res.truncated,
+      error: res.truncated
+        ? "Respons AI terpotong sebelum jawaban selesai (batas token). Coba lagi atau gunakan model yang lebih ringkas."
+        : "Server AI mengembalikan jawaban kosong.",
+    };
+  }
+  if (res.kind === "invalid_json") {
+    return { ok: false, error: res.error };
+  }
+  return {
+    ok: false,
+    timedOut: false,
+    error: formatSafeAiError(
+      null,
+      undefined,
+      settings.baseUrlHost,
+      settings.timeoutMs,
+      settings.model
+    ),
+  };
 }
 
 function parseStringArray(value: unknown): string[] {

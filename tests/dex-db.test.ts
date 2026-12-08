@@ -816,9 +816,11 @@ describe("DexDatabase (node:sqlite Persistence Layer)", () => {
       assert.ok(Math.abs(roRolled.startOfDayEquitySol - 10.6) < 1e-9);
       assert.throws(() => liveReader!.deletePosition("pos-ro-1"), /read-only/i);
 
-      // close() is idempotent
+      // close() is idempotent and subsequent reads fail loudly instead of returning silent defaults
       liveReader.close();
       liveReader.close();
+      assert.throws(() => liveReader!.listPositions(), /sudah ditutup/i);
+      assert.throws(() => liveReader!.getConfig(), /sudah ditutup/i);
       liveReader = null;
     } finally {
       liveReader?.close();
@@ -828,6 +830,39 @@ describe("DexDatabase (node:sqlite Persistence Layer)", () => {
       cleanupDbFiles(liveDb);
       cleanupDbFiles(emptyDb);
       cleanupDbFiles(missingDb);
+    }
+  });
+
+  it("closes leaked handle on corrupt readonly file and supports strict afterIso filtering", () => {
+    const corruptDb = makeTempDbPath("corrupt-ro");
+    const cutDb = makeTempDbPath("after-iso");
+    let db: DexDatabase | null = null;
+    try {
+      fs.writeFileSync(corruptDb, "NOT A VALID SQLITE FILE HEADER");
+      assert.throws(() => new DexDatabase(corruptDb, { readonly: true }));
+      // Must be removable immediately on Windows (no leaked SQLite handle).
+      fs.unlinkSync(corruptDb);
+      assert.equal(fs.existsSync(corruptDb), false);
+
+      db = new DexDatabase(cutDb);
+      db.insertClosedTrade(
+        makeSampleClosedTrade({ id: "cut-1", closedAt: "2026-12-03T10:00:00.000Z" })
+      );
+      db.insertClosedTrade(
+        makeSampleClosedTrade({ id: "cut-2", closedAt: "2026-12-03T10:00:00.001Z" })
+      );
+      const after = db.listClosedTrades({ afterIso: "2026-12-03T10:00:00.000Z" });
+      assert.deepEqual(
+        after.map((t) => t.id),
+        ["cut-2"]
+      );
+      db.close();
+      assert.throws(() => db!.listClosedTrades(), /sudah ditutup/i);
+      db = null;
+    } finally {
+      db?.close();
+      cleanupDbFiles(corruptDb);
+      cleanupDbFiles(cutDb);
     }
   });
 });

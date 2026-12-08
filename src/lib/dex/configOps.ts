@@ -399,6 +399,7 @@ export function resetPaperWalletInDb(
     ...state,
     killSwitchActive: false,
     killSwitchReason: null,
+    killSwitchResetAt: opts.nowIso,
     startOfDayEquitySol: target,
     consecutiveLosses: 0,
     updatedAt: opts.nowIso,
